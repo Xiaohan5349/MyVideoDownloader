@@ -595,7 +595,6 @@ function renderHelperJobs(rows, query = "", site = "") {
       // Update existing node in place
       const state = existing.querySelector(".helper-job-state");
       const meta = existing.querySelector(".helper-job-meta");
-      const pathEl = existing.querySelector(".helper-job-path");
       const sourceBtn = existing.querySelector(".source-button");
       const resumeBtn = existing.querySelector(".resume-button");
       const redownloadBtn = existing.querySelector(".redownload-button");
@@ -608,7 +607,7 @@ function renderHelperJobs(rows, query = "", site = "") {
       state.className = `helper-job-state ${job.status === "completed" ? "is-complete" : ""} ${job.status === "failed" ? "is-error" : ""} ${job.status === "cancelled" ? "is-cancelled" : ""} ${job.status === "missing" ? "is-missing" : ""}`;
       fillJobMeta(meta, job);
       showQuality(existing, existing.querySelector(".job-quality"), jobQuality(job));
-      setHighlighted(pathEl, job.outputPath || job.url || "", words);
+      fillJobFoot(existing, job, words);
       existing.dataset.status = job.status;
       setProgress(existing, job);
 
@@ -641,7 +640,7 @@ function renderHelperJobs(rows, query = "", site = "") {
       state.classList.toggle("is-missing", job.status === "missing");
       fillJobMeta(node.querySelector(".helper-job-meta"), job);
       showQuality(node, node.querySelector(".job-quality"), jobQuality(job));
-      setHighlighted(node.querySelector(".helper-job-path"), job.outputPath || job.url || "", words);
+      fillJobFoot(node, job, words);
 
       const sourceButton = node.querySelector(".source-button");
       const resumeButton = node.querySelector(".resume-button");
@@ -836,25 +835,42 @@ function showQuality(row, element, quality) {
   label.append(textSpan("q-num", quality.grade ? `Q${quality.grade}` : "Q–"), getMessage(QUALITY_WORDS[quality.grade]));
 }
 
-// "1080p 1920×1080 60fps / 5.6 Mbps / 2.1 GB · 11-06 09:05" for graded files, the
-// usual message otherwise; the date is left out while the job is downloading.
+// One cell per fact: "1080p | 1920×1080 | 60fps | 5.6 Mbps | 2.1 GB" for graded
+// files; the status message split at its " · " otherwise ("1.2 GB / 1.6 GB |
+// 5.0 MB/s | 1:02 left"). The CSS draws the dividers.
 function fillJobMeta(meta, job) {
   const quality = jobQuality(job);
-  const isActive = job.status === "queued" || job.status === "running";
-  const date = isActive ? "" : jobDateLabel(job.startedAt);
+  meta.textContent = "";
   if (!quality?.grade) {
-    meta.textContent = date ? `${humanJobMessage(job)} · ${date}` : humanJobMessage(job);
+    for (const text of humanJobMessage(job).split(" · ")) meta.append(textSpan("meta-cell", text));
     return;
   }
   const { width, height, bitrate, fps } = job.media;
-  meta.textContent = "";
-  const frameRate = fpsLabel(fps);
-  meta.append(textSpan("q-tier", quality.tier), ` ${width}×${height}${frameRate ? ` ${frameRate}` : ""}`);
-  if (Number(bitrate) > 0) {
-    meta.append(" / ", textSpan(quality.lowBitrate ? "q-rate is-low" : "q-rate", `${(bitrate / 1e6).toFixed(1)} Mbps${quality.lowBitrate ? " ▼" : ""}`));
-  }
-  meta.append(` / ${formatBytes(job.downloadedBytes || job.totalBytes)}`);
-  if (date) meta.append(` · ${date}`);
+  const cells = [
+    ["meta-cell q-tier", quality.tier],
+    ["meta-cell", `${width}×${height}`],
+    ["meta-cell", fpsLabel(fps)],
+    [`meta-cell q-rate${quality.lowBitrate ? " is-low" : ""}`,
+      Number(bitrate) > 0 ? `${(bitrate / 1e6).toFixed(1)} Mbps${quality.lowBitrate ? " ▼" : ""}` : ""],
+    ["meta-cell", formatBytes(job.downloadedBytes || job.totalBytes)]
+  ];
+  for (const [className, text] of cells) if (text) meta.append(textSpan(className, text));
+}
+
+// The row's last line: the folder the file is in (the name is the title; the
+// full path is the tooltip) and, once the job is done, its date.
+function fillJobFoot(row, job, words) {
+  const fullPath = job.outputPath || job.url || "";
+  const pathEl = row.querySelector(".helper-job-path");
+  setHighlighted(pathEl, job.outputPath ? folderOf(job.outputPath) : fullPath, words);
+  pathEl.title = fullPath;
+  const isActive = job.status === "queued" || job.status === "running";
+  row.querySelector(".helper-job-date").textContent = isActive ? "" : jobDateLabel(job.startedAt);
+}
+
+function folderOf(filePath) {
+  const separator = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
+  return separator > 0 ? filePath.slice(0, separator) : filePath;
 }
 
 function rowTitle(row) {

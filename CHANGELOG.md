@@ -7,6 +7,14 @@
 - Re-download removed direct and HLS/DASH videos from the Helper tab, one at a time or for the current search and site filter. Downloads use their original names and folders. When a fresh link is needed, the source page opens and the download dialog fills in those details. Opening more than five pages requires confirmation.
 - Media scan quality cards, single-quality media items, and finished video rows show the frame rate when available, rounded to a whole number. Quality cards show the bitrate when the frame rate is unknown and include both values in their tooltips when available.
 
+### Changed
+
+- Helper job rows list quality, frame rate, bitrate, size or download progress as separate cells, and show only the folder (the file name is already the title) with the date on its own line. The full path is in the folder's tooltip.
+
+### Fixed
+
+- The download dialog no longer closes while renaming: selecting the name with the mouse and releasing outside the dialog, or pressing Enter / Escape to confirm or cancel an input-method candidate, used to cancel or submit it.
+
 ## v1.14.0 - 2026-11-06
 
 ### Added

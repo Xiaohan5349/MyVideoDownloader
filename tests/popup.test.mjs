@@ -45,7 +45,7 @@ class FakeElement {
   dispatch(type, event = {}) { for (const fn of this._listeners[type] || []) fn({ target: this, ...event }); }
   setAttribute() {}
   querySelector(selector) {
-    if ([".variant-list", ".media-meta-row", ".helper-job-meta", ".redownload-button"].includes(selector)) {
+    if ([".variant-list", ".media-meta-row", ".helper-job-meta", ".helper-job-path", ".helper-job-date", ".redownload-button"].includes(selector)) {
       this._queried ||= new Map();
       if (!this._queried.has(selector)) {
         this._queried.set(selector, new FakeElement(selector === ".redownload-button" ? "button" : "div"));
@@ -632,9 +632,37 @@ test("a graded job shows its frame rate", async () => {
   await withHelperJobs(jobs, async () => {
     await timers.setIntervalCalls[0].fn();
     const meta = (id) => getElement("#helperJobs").children.find((node) => node.dataset.jobId === id)
-      .querySelector(".helper-job-meta").children.filter((child) => typeof child === "string").join("");
-    assert.match(meta("smooth"), /1920×1080 60fps/);
-    assert.doesNotMatch(meta("no-rate"), /fps/);
+      .querySelector(".helper-job-meta").children.map((cell) => cell.textContent);
+    assert.ok(meta("smooth").includes("60fps"), meta("smooth").join(" | "));
+    assert.ok(!meta("no-rate").some((cell) => cell.includes("fps")));
+  });
+});
+
+test("a job row lists its facts as separate cells and shows only its folder, with the date apart", async () => {
+  const jobs = [
+    finishedJob("cells", 2, {
+      outputPath: "D:\\Videos\\Anime\\Made-up episode.mp4", downloadedBytes: 734003200,
+      media: { width: 1920, height: 1080, codec: "h264", bitrate: 8_200_000, fps: 59.94 }
+    }),
+    {
+      ...finishedJob("busy-cells", 3, { outputPath: "D:\\Videos\\Made-up live.mp4" }),
+      status: "running", inputMode: "direct", downloadedBytes: 1_288_490_189, totalBytes: 1_717_986_918,
+      transferRateBytesPerSecond: 5_242_880, etaSeconds: 62
+    }
+  ];
+  await withHelperJobs(jobs, async () => {
+    await timers.setIntervalCalls[0].fn();
+    const row = (id) => getElement("#helperJobs").children.find((node) => node.dataset.jobId === id);
+    const cells = (id) => row(id).querySelector(".helper-job-meta").children.map((cell) => cell.textContent);
+    const text = (node) => node.children.map((child) => typeof child === "string" ? child : child.textContent).join("");
+
+    assert.deepEqual(cells("cells"), ["1080p", "1920×1080", "60fps", "8.2 Mbps", "700 MB"]);
+    assert.equal(text(row("cells").querySelector(".helper-job-path")), "D:\\Videos\\Anime");
+    assert.match(row("cells").querySelector(".helper-job-date").textContent, /\d\d-\d\d \d\d:\d\d|\d{4}-\d\d-\d\d/);
+    assert.ok(!cells("cells").some((cell) => /\d\d:\d\d/.test(cell)), "the date is not one of the cells");
+
+    assert.deepEqual(cells("busy-cells"), ["1.2 GB / 1.6 GB", "5.0 MB/s", "1:02 left"]);
+    assert.equal(row("busy-cells").querySelector(".helper-job-date").textContent, "", "no date while downloading");
   });
 });
 
