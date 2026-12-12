@@ -485,6 +485,27 @@
   "btnResumeAll": {
     "message": "Resume all ({{count}})"
   },
+  "btnRedownloadMissing": {
+    "message": "Re-download removed ({{count}})"
+  },
+  "btnRedownload": {
+    "message": "Re-download"
+  },
+  "redownloadPagesTitle": {
+    "message": "Open {{count}} pages?"
+  },
+  "redownloadPagesBody": {
+    "message": "These videos need a fresh link from their page. The name and folder are filled in when you download there."
+  },
+  "btnOpenPages": {
+    "message": "Open"
+  },
+  "msgRedownloadResult": {
+    "message": "Started {{started}}; {{needPage}} need their page"
+  },
+  "msgRedownloadOpenFailed": {
+    "message": "Could not open the source pages."
+  },
   "msgResumeAllStarted": {
     "message": "Resumed {{count}} download(s)."
   },

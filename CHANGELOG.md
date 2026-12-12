@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Re-download removed direct and HLS/DASH videos from the Helper tab, one at a time or for the current search and site filter. Downloads use their original names and folders. When a fresh link is needed, the source page opens and the download dialog fills in those details. Opening more than five pages requires confirmation.
+- Finished video rows show the frame rate when available, rounded to a whole number.
+
 ## v1.14.0 - 2026-11-06
 
 ### Added

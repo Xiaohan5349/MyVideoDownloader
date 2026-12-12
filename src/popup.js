@@ -1,6 +1,6 @@
 import {
-  DEFAULT_JOB_SORT, MESSAGE, ffmpegCommand, highlightRanges, jobDateLabel, jobProgressFraction, qualityGrade, recentRows,
-  sanitizeFilename, siteKey, sortMediaByQuality, sortRows
+  DEFAULT_JOB_SORT, MESSAGE, REDOWNLOAD_TARGETS_KEY, canRedownload, ffmpegCommand, findRedownloadTarget, highlightRanges,
+  jobDateLabel, jobProgressFraction, qualityGrade, recentRows, sanitizeFilename, siteKey, sortMediaByQuality, sortRows
 } from "./shared.js";
 import { getMessage, getUserLanguage, setUserLanguage, applyLanguageUI } from "./i18n.js";
 import { bilibiliFileName, parseBvUrl } from "./bilibili.js";
@@ -53,6 +53,7 @@ const biliQuality = document.querySelector("#biliQuality");
 const biliDownload = document.querySelector("#biliDownload");
 const biliStatus = document.querySelector("#biliStatus");
 const resumeAllButton = document.querySelector("#resumeAllButton");
+const redownloadMissingButton = document.querySelector("#redownloadMissingButton");
 const siteDirList = document.querySelector("#siteDirList");
 
 let activeTab = null;
@@ -69,6 +70,8 @@ let statusPending = false;
 let scansRunning = 0;
 let helperOnline = false;
 let helperDownloadDir = "";
+let redownloadRequest = null;
+let redownloadTargets = [];
 // media URL -> { node, variants, status, item } of the rendered item
 const mediaNodes = new Map();
 // Media URL -> { count, at } of probes this popup asked for (scan or
@@ -99,6 +102,7 @@ let lastMediaItems = [];
 // closes when it loses focus, and restores the dialog when it reopens.
 const PENDING_DIALOG_KEY = "pendingDownloadDialog";
 const PENDING_DIALOG_TTL_MS = 10 * 60_000;
+let closeActiveDialog = null;
 // Bilibili tile: the video's parts from the API, and which ones are ticked (by p).
 let biliInfo = null;
 const biliChecked = new Set();
@@ -110,6 +114,7 @@ let biliAnchor = null;
 // and the groups the user opened, kept across the 2 s re-render.
 const jobGroupNodes = new Map();
 const expandedJobGroups = new Set();
+const QUALITY_WORDS = ["qualityUnknown", "qualitySd", "qualityBlurry", "qualityClear", "qualityHigh", "qualityUltra"];
 
 rescanButton.addEventListener("click", () => whileScanning(async () => {
   if (!activeTab?.id) return;
@@ -134,6 +139,9 @@ biliDownload.addEventListener("click", () => confirmBiliDownload());
 
 refreshHelperButton.addEventListener("click", loadHelperStatus);
 resumeAllButton.addEventListener("click", resumeAllJobs);
+redownloadMissingButton.addEventListener("click", () => redownloadJobs({
+  query: jobSearchInput.value.trim(), site: jobSiteSelect.value
+}));
 document.querySelector("#runPrev").addEventListener("click", () => renderRunTile(lastRunJobs, -1));
 document.querySelector("#runNext").addEventListener("click", () => renderRunTile(lastRunJobs, 1));
 clearMissingButton.addEventListener("click", clearMissingJobs);
@@ -180,6 +188,8 @@ if (langSelector) {
 
 await applyLanguageUI();
 await loadJobSort();
+const storedTargets = await chrome.storage.local.get(REDOWNLOAD_TARGETS_KEY).catch(() => ({}));
+redownloadTargets = storedTargets[REDOWNLOAD_TARGETS_KEY] || [];
 await Promise.all([loadSettings(), loadMedia().then(loadBilibili), loadHelperStatus()]);
 window.setInterval(() => {
   retryUnknownSizes();
@@ -293,7 +303,9 @@ async function whileScanning(task) {
 // Sizes and resolutions found after the scan answered, and media detected
 // while the popup is open, arrive through storage; show them as they come.
 function onMediaStorageChanged(changes, area) {
-  if (area !== "local" || !activeTab?.id || !changes[`tabMedia:${activeTab.id}`]) return;
+  if (area !== "local") return;
+  if (changes[REDOWNLOAD_TARGETS_KEY]) redownloadTargets = changes[REDOWNLOAD_TARGETS_KEY].newValue || [];
+  if (!activeTab?.id || !changes[`tabMedia:${activeTab.id}`]) return;
   window.clearTimeout(mediaRefreshTimer);
   mediaRefreshTimer = window.setTimeout(refreshMediaList, 300);
 }
@@ -427,6 +439,9 @@ async function loadHelperStatus() {
     const resumable = online ? Number(stats?.resumable) || 0 : 0;
     resumeAllButton.hidden = !resumable;
     resumeAllButton.textContent = getMessage("btnResumeAll", { count: String(resumable) });
+    const redownloadable = online ? Number(response.redownloadable) || 0 : 0;
+    redownloadMissingButton.hidden = !redownloadable;
+    redownloadMissingButton.textContent = getMessage("btnRedownloadMissing", { count: redownloadable });
 
     // Searching needs the helper: offline there is only the cached recent list.
     jobSearchInput.disabled = !online;
@@ -583,6 +598,7 @@ function renderHelperJobs(rows, query = "", site = "") {
       const pathEl = existing.querySelector(".helper-job-path");
       const sourceBtn = existing.querySelector(".source-button");
       const resumeBtn = existing.querySelector(".resume-button");
+      const redownloadBtn = existing.querySelector(".redownload-button");
       const browserBtn = existing.querySelector(".browser-button");
       const cancelBtn = existing.querySelector(".cancel-button");
       const showBtn = existing.querySelector(".show-button");
@@ -601,6 +617,7 @@ function renderHelperJobs(rows, query = "", site = "") {
       sourceBtn.disabled = !job.sourcePageUrl;
       sourceBtn.dataset.sourceUrl = job.sourcePageUrl || "";
       resumeBtn.disabled = !job.resumable;
+      if (redownloadBtn) redownloadBtn.disabled = !canRedownload(job) || redownloadRequest?.jobIds?.[0] === job.id;
       browserBtn.disabled = !canRetryInBrowser(job);
       cancelBtn.disabled = !isActive;
       showBtn.disabled = !fileExists;
@@ -628,6 +645,7 @@ function renderHelperJobs(rows, query = "", site = "") {
 
       const sourceButton = node.querySelector(".source-button");
       const resumeButton = node.querySelector(".resume-button");
+      const redownloadButton = node.querySelector(".redownload-button");
       const browserButton = node.querySelector(".browser-button");
       const cancelButton = node.querySelector(".cancel-button");
       const showButton = node.querySelector(".show-button");
@@ -637,6 +655,10 @@ function renderHelperJobs(rows, query = "", site = "") {
       sourceButton.disabled = !job.sourcePageUrl;
       sourceButton.dataset.sourceUrl = job.sourcePageUrl || "";
       resumeButton.disabled = !job.resumable;
+      if (redownloadButton) {
+        redownloadButton.disabled = !canRedownload(job) || redownloadRequest?.jobIds?.[0] === job.id;
+        redownloadButton.addEventListener("click", () => redownloadJobs({ jobIds: [job.id] }, redownloadButton));
+      }
       browserButton.disabled = !canRetryInBrowser(job);
       cancelButton.disabled = !isActive;
       showButton.disabled = !fileExists;
@@ -775,8 +797,6 @@ function placeInOrder(parent, nodes) {
 
 // --- Quality grade (B + HUD): five cells and "Q4 High" ---
 
-const QUALITY_WORDS = ["qualityUnknown", "qualitySd", "qualityBlurry", "qualityClear", "qualityHigh", "qualityUltra"];
-
 // The graded facts to show for a job: a grade for finished files, grade 0
 // ("unknown") when the file is gone or could not be read, null otherwise.
 function jobQuality(job) {
@@ -816,7 +836,7 @@ function showQuality(row, element, quality) {
   label.append(textSpan("q-num", quality.grade ? `Q${quality.grade}` : "Q–"), getMessage(QUALITY_WORDS[quality.grade]));
 }
 
-// "1080p 1920×1080 / 5.6 Mbps / 2.1 GB · 11-06 09:05" for graded files, the
+// "1080p 1920×1080 60fps / 5.6 Mbps / 2.1 GB · 11-06 09:05" for graded files, the
 // usual message otherwise; the date is left out while the job is downloading.
 function fillJobMeta(meta, job) {
   const quality = jobQuality(job);
@@ -826,9 +846,10 @@ function fillJobMeta(meta, job) {
     meta.textContent = date ? `${humanJobMessage(job)} · ${date}` : humanJobMessage(job);
     return;
   }
-  const { width, height, bitrate } = job.media;
+  const { width, height, bitrate, fps } = job.media;
   meta.textContent = "";
-  meta.append(textSpan("q-tier", quality.tier), ` ${width}×${height}`);
+  const frameRate = Number(fps) > 0 ? ` ${Math.round(fps)}fps` : "";
+  meta.append(textSpan("q-tier", quality.tier), ` ${width}×${height}${frameRate}`);
   if (Number(bitrate) > 0) {
     meta.append(" / ", textSpan(quality.lowBitrate ? "q-rate is-low" : "q-rate", `${(bitrate / 1e6).toFixed(1)} Mbps${quality.lowBitrate ? " ▼" : ""}`));
   }
@@ -868,6 +889,7 @@ async function setJobSort(sort) {
 // helper's saved download folder. onConfirm receives { filename, downloadDir }.
 // initial: values restored after the folder picker closed the popup.
 function confirmDownload(item, onConfirm, variant = null, initial = {}) {
+  const target = findRedownloadTarget(redownloadTargets, activeTab?.url, [item.url, variant?.url].filter(Boolean));
   const quality = variant?.quality || item.quality;
   const kindLabel = [
     item.kind === "direct" ? getMessage("labelDirectDownload") : getMessage("labelStreamKind", { kind: item.kind.toUpperCase() }),
@@ -881,7 +903,7 @@ function confirmDownload(item, onConfirm, variant = null, initial = {}) {
 
   const nameInput = document.createElement("input");
   nameInput.type = "text";
-  nameInput.value = initial.filename ?? defaultFileBase(item);
+  nameInput.value = initial.filename ?? target?.filename ?? defaultFileBase(item);
   nameInput.spellcheck = false;
   const extension = document.createElement("span");
   extension.className = "confirm-ext";
@@ -891,7 +913,7 @@ function confirmDownload(item, onConfirm, variant = null, initial = {}) {
   const siteOption = chooseFolder ? siteFolderOption(initial) : null;
   const dirInput = document.createElement("input");
   dirInput.type = "text";
-  dirInput.value = initial.downloadDir || siteOption?.remembered || helperDownloadDir;
+  dirInput.value = initial.downloadDir || target?.downloadDir || siteOption?.remembered || helperDownloadDir;
   dirInput.spellcheck = false;
   const browseButton = document.createElement("button");
   browseButton.type = "button";
@@ -914,10 +936,15 @@ function confirmDownload(item, onConfirm, variant = null, initial = {}) {
       label: getMessage("btnDownload"),
       className: "btn-primary",
       onClick: () => {
-        applySiteFolder(siteOption, dirInput.value.trim());
+        const downloadDir = chooseFolder ? dirInput.value.trim() : "";
+        // A one-off re-download folder should not replace a site's saved default.
+        const usesTargetFolder = target?.downloadDir === downloadDir;
+        const rememberChanged = siteOption?.box.checked !== Boolean(siteOption?.remembered);
+        if (!usesTargetFolder || rememberChanged) applySiteFolder(siteOption, downloadDir);
         onConfirm({
           filename: nameInput.value.trim(),
-          downloadDir: chooseFolder ? dirInput.value.trim() : ""
+          downloadDir,
+          ...(target?.jobId ? { replacesJobId: target.jobId } : {})
         });
       }
     }
@@ -1266,8 +1293,6 @@ async function startBiliDownload(pages, output) {
 // behave like the cancel path (close without a callback).
 // options.content: extra element shown above the buttons.
 // options.onClose: runs whenever the dialog closes, by any path.
-let closeActiveDialog = null;
-
 function openDialog(titleText, nameText, kindText, actions, actionsClassName = "", options = {}) {
   closeActiveDialog?.();
 
@@ -1732,6 +1757,37 @@ async function resumeAllJobs() {
     }), true);
   }
   await loadHelperStatus();
+}
+
+async function redownloadJobs(request, button = redownloadMissingButton) {
+  if (redownloadRequest) return;
+  redownloadRequest = request;
+  button.disabled = true;
+  redownloadMissingButton.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ type: MESSAGE.DOWNLOADS_JOBS_REDOWNLOAD, ...request }).catch(() => null);
+    if (!response?.ok) {
+      showNotice(response?.error === "HELPER_OFFLINE"
+        ? getMessage("msgStartHelperHint")
+        : response?.error || getMessage("msgDownloadFailed"), true);
+      return;
+    }
+    if (!response.opened && response.pages?.length) {
+      const { pages } = response;
+      openDialog(getMessage("redownloadPagesTitle", { count: pages.length }), "", getMessage("redownloadPagesBody"), [
+        { label: getMessage("btnCancel"), className: "btn-ghost", focus: true },
+        { label: getMessage("btnOpenPages"), className: "btn-primary", onClick: async () => {
+          const result = await chrome.runtime.sendMessage({ type: MESSAGE.REDOWNLOAD_OPEN_PAGES, pages }).catch(() => null);
+          if (!result?.ok) showNotice(result?.error || getMessage("msgRedownloadOpenFailed"), true);
+        } }
+      ]);
+    }
+    showNotice(getMessage("msgRedownloadResult", { started: response.started, needPage: response.needPage }));
+  } finally {
+    redownloadRequest = null;
+    redownloadMissingButton.disabled = false;
+    await loadHelperStatus();
+  }
 }
 
 function openSourcePage(url) {

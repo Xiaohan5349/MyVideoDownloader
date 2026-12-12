@@ -1473,7 +1473,8 @@ span.variant-chip:hover {
   color: var(--blue);
 }
 
-.helper-job-actions .resume-button {
+.helper-job-actions .resume-button,
+.helper-job-actions .redownload-button {
   border-color: transparent;
   background: var(--blue-wash);
   color: var(--blue);
@@ -1491,6 +1492,7 @@ span.variant-chip:hover {
 }
 
 .helper-job-actions .resume-button:hover:not(:disabled),
+.helper-job-actions .redownload-button:hover:not(:disabled),
 .helper-job-actions .cancel-button:hover:not(:disabled) {
   background-image: linear-gradient(var(--hover), var(--hover));
 }

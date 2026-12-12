@@ -485,6 +485,27 @@
   "btnResumeAll": {
     "message": "全部继续 ({{count}})"
   },
+  "btnRedownloadMissing": {
+    "message": "重新下载已移除 ({{count}})"
+  },
+  "btnRedownload": {
+    "message": "重新下载"
+  },
+  "redownloadPagesTitle": {
+    "message": "打开 {{count}} 个网页？"
+  },
+  "redownloadPagesBody": {
+    "message": "这些视频需要从原网页重新获取地址。在网页上下载时会自动填好原文件名和文件夹。"
+  },
+  "btnOpenPages": {
+    "message": "打开"
+  },
+  "msgRedownloadResult": {
+    "message": "已开始 {{started}} 个，{{needPage}} 个需要在网页上重新下载"
+  },
+  "msgRedownloadOpenFailed": {
+    "message": "无法打开原网页。"
+  },
   "msgResumeAllStarted": {
     "message": "已继续 {{count}} 个下载。"
   },
