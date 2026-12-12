@@ -8,7 +8,7 @@ import {
 import { getMessage, initI18n } from "./i18n.js";
 import { loadBilibiliDetails, loadBilibiliPlayback } from "./bilibili.js";
 
-console.log("[ds] Service worker started v1.14.0");
+console.log("[ds] Service worker started v1.15.0");
 
 const SETTINGS_KEY = "settings";
 const TAB_MEDIA_PREFIX = "tabMedia:";

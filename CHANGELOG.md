@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.15.0 - 2026-12-11
+
 ### Added
 
 - Re-download removed direct and HLS/DASH videos from the Helper tab, one at a time or for the current search and site filter. Downloads use their original names and folders. When a fresh link is needed, the source page opens and the download dialog fills in those details. Opening more than five pages requires confirmation.
