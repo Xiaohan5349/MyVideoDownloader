@@ -100,6 +100,31 @@ it("GET /jobs returns empty array initially", async () => {
   assert.ok(Array.isArray(res.body.jobs));
 });
 
+it("GET /jobs counts re-downloadable removed jobs after filtering", async () => {
+  const fixtures = [
+    { id: "removed-direct", inputMode: "direct", site: "site.example", filename: "Sample clip.mp4" },
+    { id: "removed-stream", inputMode: "browser", site: "site.example", filename: "Sample stream.mp4" },
+    { id: "removed-bilibili", inputMode: "bilibili", site: "site.example", filename: "Another clip.mp4" },
+    { id: "removed-other", inputMode: "direct", site: "other.example", filename: "Other clip.mp4" }
+  ];
+  for (const { id, inputMode, site, filename } of fixtures) {
+    jobs.set(id, { id, status: "missing", inputMode, sourcePageUrl: `https://${site}/watch`,
+      outputPath: path.join(process.env.DOWNLOAD_DIR, filename), fileExists: false });
+  }
+  try {
+    assert.equal((await fetchJson("/jobs")).body.redownloadable, 3);
+    const page = await fetchJson("/jobs?site=site.example&limit=1&offset=1");
+    assert.equal(page.body.jobs.length, 1);
+    assert.equal(page.body.redownloadable, 2);
+    assert.equal((await fetchJson("/jobs?site=site.example&q=clip")).body.redownloadable, 1);
+
+    jobs.get("removed-other").status = "failed";
+    assert.equal((await fetchJson("/jobs")).body.redownloadable, 2);
+  } finally {
+    for (const { id } of fixtures) jobs.delete(id);
+  }
+});
+
 it("GET / returns a minimal offline status page", async () => {
   const res = await fetchJson("/");
   assert.equal(res.status, 200);
@@ -1581,6 +1606,7 @@ it("a finished Bilibili job records the output's resolution and bitrate", async 
     assert.equal(listed.media.height, 64);
     assert.equal(listed.media.codec, "mpeg4");
     assert.ok(listed.media.bitrate > 0, JSON.stringify(listed.media));
+    assert.equal(listed.media.fps, 10);
     assert.ok(listed.media.probedAt > 0);
   } finally {
     await closeUpstreams(video, audio);
@@ -1639,6 +1665,33 @@ it("backfillJobMedia probes old completed jobs once", async (t) => {
   } finally {
     jobs.delete(old.id);
     jobs.delete(deleted.id);
+  }
+});
+
+it("backfillJobMedia adds the frame rate to jobs probed before fps existed", async (t) => {
+  const media = await bilibiliMedia();
+  if (!media) return t.skip("ffmpeg is not installed");
+  const file = path.join(process.env.DOWNLOAD_DIR, "old-probed.mp4");
+  await writeFile(file, media.video);
+  const old = { id: "old-probed-job", status: "completed", outputPath: file,
+    media: { width: 64, height: 64, codec: "mpeg4", bitrate: 1, probedAt: 1 } };
+  const failed = { ...old, id: "old-failed-probe", media: { failed: true, probedAt: 1 } };
+  const soundOnly = { ...old, id: "old-sound-only-probe", media: { noVideo: true, probedAt: 1 } };
+  const unknownRate = { ...old, id: "old-unknown-rate", media: { ...old.media, fps: null } };
+  const fixtures = [old, failed, soundOnly, unknownRate];
+  for (const job of fixtures) jobs.set(job.id, job);
+  try {
+    await serverModule.backfillJobMedia();
+    assert.equal(old.media.fps, 10);
+    assert.deepEqual(failed.media, { failed: true, probedAt: 1 });
+    assert.deepEqual(soundOnly.media, { noVideo: true, probedAt: 1 });
+    assert.equal(unknownRate.media.fps, null);
+    assert.equal(unknownRate.media.probedAt, 1);
+    const first = old.media.probedAt;
+    await serverModule.backfillJobMedia();
+    assert.equal(old.media.probedAt, first, "probed only once");
+  } finally {
+    for (const job of fixtures) jobs.delete(job.id);
   }
 });
 

@@ -180,10 +180,14 @@ const server = http.createServer(async (req, res) => {
       let allJobs = Array.from(jobs.values()).reverse();
       if (page.query) allJobs = allJobs.filter((job) => jobMatchesQuery(job, page.query));
       if (page.site) allJobs = allJobs.filter((job) => jobSite(job) === page.site);
+      const redownloadable = allJobs.filter((job) =>
+        job.status === "missing" && (job.inputMode === "direct" || job.inputMode === "browser")
+      ).length;
       writeJson(res, 200, {
         ok: true,
         jobs: allJobs.slice(page.offset, page.offset + page.limit).map((job) => ({ ...job, site: jobSite(job) })),
         total: allJobs.length,
+        redownloadable,
         limit: page.limit,
         offset: page.offset,
         query: page.query,
@@ -1250,12 +1254,20 @@ function runFfprobe(url, headers, isPlaylist) {
   });
 }
 
-// --- What a finished file really is (resolution, codec, bitrate) ---
+// --- What a finished file really is (resolution, codec, bitrate, frame rate) ---
 
-// { width, height, codec, bitrate, probedAt } | { noVideo: true, probedAt } |
+function parseFrameRate(value) {
+  if (typeof value !== "string") return null;
+  const [numerator, denominator = "1", extra] = value.split("/");
+  const fps = Number(numerator) / Number(denominator);
+  if (extra !== undefined || !Number.isFinite(fps) || fps <= 0) return null;
+  return Math.round(fps * 100) / 100;
+}
+
+// { width, height, codec, bitrate, fps, probedAt } | { noVideo: true, probedAt } |
 // { failed: true, probedAt } (ffprobe missing, timed out, or not a media file).
 function probeMediaFile(filePath) {
-  const args = ["-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height,bit_rate:format=bit_rate", "-of", "json", filePath];
+  const args = ["-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height,bit_rate,avg_frame_rate:format=bit_rate", "-of", "json", filePath];
   return new Promise((resolve) => {
     let output = "";
     let settled = false;
@@ -1281,12 +1293,17 @@ function probeMediaFile(filePath) {
         const video = streams.find((stream) => stream.codec_type === "video" && stream.width > 0 && stream.height > 0);
         if (!video) return finish({ noVideo: true });
         const bitrate = Number(video.bit_rate) || Number(data.format?.bit_rate) || null;
-        finish({ width: video.width, height: video.height, codec: String(video.codec_name || ""), bitrate });
+        const fps = parseFrameRate(video.avg_frame_rate);
+        finish({ width: video.width, height: video.height, codec: String(video.codec_name || ""), bitrate, fps });
       } catch {
         finish({ failed: true });
       }
     });
   });
+}
+
+function hasFullMedia(media) {
+  return Boolean(media) && (media.failed || media.noVideo || "fps" in media);
 }
 
 // One ffprobe at a time; finished jobs get their facts after they show as
@@ -1296,9 +1313,9 @@ let mediaProbeChain = Promise.resolve();
 // file ffprobe has open (EBUSY), so removing the file waits for it.
 const runningMediaProbes = new Map();
 function queueMediaProbe(job) {
-  if (!job?.outputPath || job.media) return mediaProbeChain;
+  if (!job?.outputPath || hasFullMedia(job.media)) return mediaProbeChain;
   mediaProbeChain = mediaProbeChain.then(async () => {
-    if (job.media || job.status !== "completed" || !existsSync(job.outputPath)) return;
+    if (hasFullMedia(job.media) || job.status !== "completed" || !existsSync(job.outputPath)) return;
     const probe = probeMediaFile(job.outputPath);
     runningMediaProbes.set(job.id, probe);
     try {
@@ -1316,10 +1333,10 @@ function mediaProbesIdle() {
   return mediaProbeChain;
 }
 
-// Jobs finished before the helper probed files.
+// Jobs finished before the helper probed files or recorded frame rates.
 async function backfillJobMedia() {
   for (const job of jobs.values()) {
-    if (job.status === "completed" && !job.media) queueMediaProbe(job);
+    if (job.status === "completed" && !hasFullMedia(job.media)) queueMediaProbe(job);
   }
   await mediaProbeChain;
 }
