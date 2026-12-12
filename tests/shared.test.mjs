@@ -2,10 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   addUniqueMedia,
+  canRedownload,
   classifyMedia,
   estimateBytes,
   fallbackBandwidthForQuality,
   ffmpegCommand,
+  findRedownloadTarget,
   highlightRanges,
   mergeSettings,
   siteKey,
@@ -14,9 +16,45 @@ import {
   normalizeMediaItem,
   parseDashManifest,
   parseHlsManifest,
+  redownloadOutput,
   sanitizeFilename,
   sortMediaByQuality
 } from "../src/shared.js";
+
+test("only removed direct and browser jobs can be re-downloaded", () => {
+  assert.equal(canRedownload({ status: "missing", inputMode: "direct" }), true);
+  assert.equal(canRedownload({ status: "missing", inputMode: "browser" }), true);
+  assert.equal(canRedownload({ status: "missing", inputMode: "bilibili" }), false);
+  assert.equal(canRedownload({ status: "completed", inputMode: "direct" }), false);
+});
+
+test("re-download output keeps the original base name and folder", () => {
+  assert.deepEqual(redownloadOutput({ outputPath: "C:\\Videos\\Clip one.mp4" }), {
+    filename: "Clip one", downloadDir: "C:\\Videos", extension: "mp4"
+  });
+  assert.deepEqual(redownloadOutput({ outputPath: "/v/a.b.webm", downloadDir: "/x" }), {
+    filename: "a.b", downloadDir: "/x", extension: "webm"
+  });
+  assert.equal(redownloadOutput({ outputPath: "C:\\Clip.mp4" }).downloadDir, "C:\\");
+  assert.equal(redownloadOutput({ outputPath: "/Clip.mp4" }).downloadDir, "/");
+});
+
+test("re-download targets match the selected variant path or a lone target on the page", () => {
+  const now = Date.now();
+  const sourcePageUrl = "https://site.example/watch";
+  const first = { jobId: "first", sourcePageUrl, urlPath: "https://site.example/360.m3u8", savedAt: now };
+  const second = { jobId: "second", sourcePageUrl, urlPath: "https://site.example/720.m3u8", savedAt: now };
+  const master = "https://site.example/master.m3u8";
+  const variant = `${second.urlPath}?signature=fresh`;
+
+  assert.equal(findRedownloadTarget([first, second], sourcePageUrl, [master, variant], now), second);
+  assert.equal(findRedownloadTarget([first, second], sourcePageUrl, [master], now), null);
+  assert.equal(findRedownloadTarget([first, second], sourcePageUrl, [first.urlPath, variant], now), null);
+  assert.equal(findRedownloadTarget([first, second], sourcePageUrl, ["invalid URL"], now), null);
+  assert.equal(findRedownloadTarget([first], sourcePageUrl, [master], now), first);
+  assert.equal(findRedownloadTarget([first], sourcePageUrl, [master], now + 24 * 60 * 60 * 1000 + 1), null);
+  assert.equal(findRedownloadTarget([first], "https://site.example/other", [master], now), null);
+});
 
 test("classifyMedia detects direct URLs and manifests", () => {
   assert.deepEqual(classifyMedia("https://example.com/video.mp4"), { extension: "mp4", kind: "direct" });

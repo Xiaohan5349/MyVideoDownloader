@@ -1,7 +1,9 @@
 import {
-  MESSAGE, addUniqueMedia, classifyMedia, DIRECT_EXTENSIONS,
+  MESSAGE, REDOWNLOAD_PAGE_LIMIT, REDOWNLOAD_TARGETS_KEY, REDOWNLOAD_TARGET_TTL_MS,
+  addUniqueMedia, canRedownload, classifyMedia, DIRECT_EXTENSIONS,
   estimateBytes, fallbackBandwidthForQuality, isSegmentFile, mergeSettings,
-  normalizeMediaItem, parseDashManifest, parseHlsManifest, recentRows, sanitizeFilename
+  normalizeMediaItem, parseDashManifest, parseHlsManifest, recentRows, redownloadOutput,
+  sanitizeFilename, siteKey, urlPath
 } from "./shared.js";
 import { getMessage, initI18n } from "./i18n.js";
 import { loadBilibiliDetails, loadBilibiliPlayback } from "./bilibili.js";
@@ -152,6 +154,14 @@ async function handleMessage(message, sender) {
   }
 
   if (message.type === MESSAGE.DOWNLOADS_START) {
+    const replacesJobId = message.output?.replacesJobId;
+    if (replacesJobId) {
+      return enqueueRedownload(async () => {
+        const result = await watchStartedJob(await startDownload(message.item, message.variant, message.output));
+        if (result.ok) await forgetReplacedJob(replacesJobId);
+        return result;
+      });
+    }
     return watchStartedJob(await startDownload(message.item, message.variant, message.output));
   }
 
@@ -180,6 +190,8 @@ async function handleMessage(message, sender) {
 
   if (message.type === MESSAGE.DOWNLOADS_JOB_RESUME) return watchStartedJob(await resumeHelperJob(message.jobId));
   if (message.type === MESSAGE.DOWNLOADS_JOBS_RESUME_ALL) return resumeAllHelperJobs();
+  if (message.type === MESSAGE.DOWNLOADS_JOBS_REDOWNLOAD) return enqueueRedownload(() => redownloadMissingJobs(message));
+  if (message.type === MESSAGE.REDOWNLOAD_OPEN_PAGES) return openRedownloadPages(message.pages);
 
   if (message.type === MESSAGE.DOWNLOADS_JOB_GET) return getHelperJob(message.jobId);
   if (message.type === MESSAGE.DOWNLOADS_JOB_SHOW) return showHelperJob(message.jobId);
@@ -625,6 +637,7 @@ async function startStreamDownload(media, variant, { allowHelperFallback = true,
   // the download survives the source tab being frozen, discarded or closed.
   const extension = await startOffscreenDownload(media, variant, output);
   if (extension.ok || extension.error === "DRM_PROTECTED_UNSUPPORTED") return extension;
+  if (!allowHelperFallback && extension.error === "HELPER_OFFLINE") return extension;
   console.warn("[ds] extension mode unavailable, using page mode:", extension.error);
   return startPageDownload(media, variant, { allowHelperFallback, output });
 }
@@ -718,6 +731,7 @@ async function startPageDownload(media, variant, { allowHelperFallback = true, o
       if (response.helperJob?.id) await trackActiveDownload(response.helperJob.id, { mode: "page", tabId });
       return { ok: true, helperJob: response.helperJob, resumed: Boolean(response.resumed), mode: "page" };
     }
+    if (!allowHelperFallback && response?.error === "HELPER_OFFLINE") return response;
     if (["SERVER_PROTECTED_UNSUPPORTED", "DRM_PROTECTED_UNSUPPORTED", "JOB_CANCELLED", "SEGMENT_DOWNLOAD_FAILED", "SEGMENTS_INCOMPLETE"].includes(response?.error) ||
         response?.error?.startsWith("HELPER_COMPLETE_")) {
       return response;
@@ -741,17 +755,8 @@ async function resumeHelperJob(jobId, { openPage = true } = {}) {
   if (job.resumable && job.inputMode === "bilibili") return resumeBilibiliHelperJob(job);
   if (!job.resumable || job.inputMode !== "browser") return { ok: false, error: "JOB_NOT_RESUMABLE" };
 
-  const isDash = job.streamKind === "dash";
-  const media = normalizeMediaItem({
-    url: job.url,
-    kind: isDash ? "dash" : "hls",
-    extension: isDash ? "mpd" : "m3u8",
-    sourcePageUrl: job.sourcePageUrl || "",
-    headers: cachedHeadersForUrl(job.url)
-  });
+  const { media, variant } = storedStreamSource(job);
   if (!media) return { ok: false, error: "JOB_NOT_RESUMABLE" };
-  // One MPD serves every quality; ask for the one the job started with.
-  const variant = isDash && job.quality ? { url: job.url, quality: job.quality } : null;
 
   // Never fall back to a fresh helper-direct job: it would not resume.
   const started = await startStreamDownload(media, variant, { allowHelperFallback: false });
@@ -764,6 +769,21 @@ async function resumeHelperJob(jobId, { openPage = true } = {}) {
     return { ok: false, error: "SOURCE_PAGE_OPENED" };
   }
   return started;
+}
+
+function storedStreamSource(job, title) {
+  const isDash = job.streamKind === "dash";
+  const media = normalizeMediaItem({
+    url: job.url,
+    kind: isDash ? "dash" : "hls",
+    extension: isDash ? "mpd" : "m3u8",
+    title,
+    sourcePageUrl: job.sourcePageUrl || "",
+    headers: cachedHeadersForUrl(job.url)
+  });
+  // One MPD serves every quality; ask for the one the job started with.
+  const variant = isDash && job.quality ? { url: job.url, quality: job.quality } : null;
+  return { media, variant };
 }
 
 // The helper keeps the finished chunks; send the headers again because the
@@ -864,6 +884,99 @@ async function resumeAllHelperJobs() {
     else lastError = result.error;
   }
   return { ok: !lastError, resumed, failed: resumable.length - resumed, error: lastError || undefined };
+}
+
+// --- Re-download removed jobs ---
+
+// A row and a batch may refer to the same record, and target updates share one storage key.
+let redownloadChain = Promise.resolve();
+function enqueueRedownload(operation) {
+  const next = redownloadChain.then(operation);
+  redownloadChain = next.catch(() => {});
+  return next;
+}
+
+async function redownloadMissingJobs({ jobIds, query, site }) {
+  const summary = { ok: false, started: 0, needPage: 0, pages: [], opened: false };
+  let jobs = [];
+  if (Array.isArray(jobIds)) {
+    for (const jobId of new Set(jobIds)) {
+      const result = await getHelperJob(jobId);
+      if (result.error === "HELPER_OFFLINE") return { ...summary, error: result.error };
+      if (result.ok) jobs.push(result.job);
+    }
+  } else {
+    const params = helperJobListParams(500, query, site);
+    const response = await fetch(`${HELPER_URL}/jobs?${params}`).catch(() => null);
+    if (!response?.ok) return { ...summary, error: "HELPER_OFFLINE" };
+    const payload = await response.json().catch(() => ({}));
+    if (Array.isArray(payload.jobs)) jobs = payload.jobs;
+  }
+
+  const removed = jobs.filter(canRedownload).sort((a, b) => (Date.parse(a.startedAt) || 0) - (Date.parse(b.startedAt) || 0));
+  const targets = [];
+  for (const job of removed) {
+    const { filename, downloadDir, extension } = redownloadOutput(job);
+    const output = { filename, downloadDir };
+    const result = await startRemovedJob(job, extension, output);
+    if (result.error === "HELPER_OFFLINE") return { ...summary, error: result.error };
+    if (result.ok && result.helperJob?.id) {
+      summary.started += 1;
+      const forgotten = await forgetReplacedJob(job.id);
+      await watchStartedJob(result);
+      if (forgotten.error === "HELPER_OFFLINE") return { ...summary, error: forgotten.error };
+    } else {
+      targets.push({
+        jobId: job.id, sourcePageUrl: job.sourcePageUrl || "", urlPath: urlPath(job.url),
+        filename, downloadDir, savedAt: Date.now()
+      });
+    }
+  }
+
+  // Wait until the batch is done so going offline never leaves page fallbacks from a partial run.
+  if (targets.length) await updateRedownloadTargets({ add: targets });
+  const pages = [...new Set(targets.map((target) => target.sourcePageUrl).filter(siteKey))];
+  const opened = pages.length <= REDOWNLOAD_PAGE_LIMIT;
+  if (opened) await openRedownloadPages(pages);
+  return { ...summary, ok: true, needPage: targets.length, pages, opened };
+}
+
+function startRemovedJob(job, extension, output) {
+  if (job.inputMode === "direct") {
+    const media = normalizeMediaItem({
+      url: job.url, kind: "direct", extension, title: output.filename, sourcePageUrl: job.sourcePageUrl
+    });
+    if (media) return startHelperDirectDownload(media, output);
+  } else {
+    const { media, variant } = storedStreamSource(job, output.filename);
+    if (media) return startStreamDownload(media, variant, { allowHelperFallback: false, output });
+  }
+  return { ok: false, error: "INVALID_MEDIA" };
+}
+
+async function openRedownloadPages(pages) {
+  const urls = Array.isArray(pages) ? [...new Set(pages.filter(siteKey))] : [];
+  for (const url of urls) await openOrFocusTab(url);
+  return { ok: true, opened: urls.length };
+}
+
+async function forgetReplacedJob(jobId) {
+  const result = await forgetHelperJob(jobId);
+  if (result.ok || result.error === "JOB_NOT_FOUND") {
+    await updateRedownloadTargets({ remove: [jobId] }).catch(() => {});
+  }
+  return result;
+}
+
+async function updateRedownloadTargets({ add = [], remove = [] }) {
+  const stored = await chrome.storage.local.get(REDOWNLOAD_TARGETS_KEY);
+  const targets = stored[REDOWNLOAD_TARGETS_KEY] || [];
+  const cutoff = Date.now() - REDOWNLOAD_TARGET_TTL_MS;
+  const removeIds = new Set([...remove, ...add.map((target) => target.jobId)]);
+  const retained = targets.filter((target) => target.savedAt > cutoff && !removeIds.has(target.jobId));
+  if (add.length || retained.length !== targets.length) {
+    await chrome.storage.local.set({ [REDOWNLOAD_TARGETS_KEY]: [...retained, ...add] });
+  }
 }
 
 async function postToHelper(path, body) {
@@ -1115,26 +1228,33 @@ async function getHelperJob(jobId) {
   }
 }
 
+function helperJobListParams(limit, query, site) {
+  const search = String(query || "").trim();
+  const siteFilter = String(site || "").trim();
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (search) params.set("q", search);
+  if (siteFilter) params.set("site", siteFilter);
+  return params;
+}
+
 // query / site: the popup's job search and site filter. The recent jobs stay
 // unfiltered (they feed the summary and the run tile); matches come back in
 // searchJobs.
 async function getHelperStatus(query = "", site = "") {
-  const search = String(query || "").trim();
-  const siteFilter = String(site || "").trim();
-  const searchParams = new URLSearchParams({ limit: String(JOB_SEARCH_LIMIT) });
-  if (search) searchParams.set("q", search);
-  if (siteFilter) searchParams.set("site", siteFilter);
+  const searchParams = helperJobListParams(JOB_SEARCH_LIMIT, query, site);
+  const hasFilter = searchParams.has("q") || searchParams.has("site");
   try {
     const [healthRes, jobsRes, searchRes] = await Promise.all([
       fetch(`${HELPER_URL}/health`),
       // The popup lists 20 rows; a Bilibili video's parts share one row.
       fetch(`${HELPER_URL}/jobs?limit=200`),
-      search || siteFilter ? fetch(`${HELPER_URL}/jobs?${searchParams}`) : null
+      hasFilter ? fetch(`${HELPER_URL}/jobs?${searchParams}`) : null
     ]);
     const health = await healthRes.json().catch(() => ({}));
     const jobs = await jobsRes.json().catch(() => ({}));
     const jobsList = Array.isArray(jobs.jobs) ? jobs.jobs : [];
     const found = searchRes ? await searchRes.json().catch(() => ({})) : null;
+    const redownloadable = searchRes ? found?.redownloadable : jobs.redownloadable;
 
     if (healthRes.ok) {
       const recent = recentRows(jobsList, 20).flatMap((row) => row.jobs);
@@ -1149,13 +1269,14 @@ async function getHelperStatus(query = "", site = "") {
       jobs: jobsList,
       searchJobs: found ? (Array.isArray(found.jobs) ? found.jobs : []) : null,
       sites: Array.isArray(jobs.sites) ? jobs.sites : [],
+      redownloadable: Number.isInteger(redownloadable) ? redownloadable : 0,
       // /jobs reports the total at the top level, not inside stats.
       stats: jobs.stats ? { ...jobs.stats, total: Number.isInteger(jobs.total) ? jobs.total : jobsList.length } : null
     };
   } catch {
     const cached = await chrome.storage.local.get("recentJobs").catch(() => ({}));
     return {
-      ok: true, online: false, health: null, jobs: [],
+      ok: true, online: false, health: null, jobs: [], redownloadable: 0,
       cachedJobs: cached.recentJobs || []
     };
   }

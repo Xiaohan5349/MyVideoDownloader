@@ -10,6 +10,8 @@ export const MESSAGE = Object.freeze({
   DOWNLOADS_JOB_CANCEL: "downloads:jobCancel",
   DOWNLOADS_JOB_RESUME: "downloads:jobResume",
   DOWNLOADS_JOBS_RESUME_ALL: "downloads:jobsResumeAll",
+  DOWNLOADS_JOBS_REDOWNLOAD: "downloads:jobsRedownload",
+  REDOWNLOAD_OPEN_PAGES: "downloads:redownloadOpenPages",
   DOWNLOADS_JOBS_CLEAR_MISSING: "downloads:jobClearMissing",
   HELPER_STATUS_GET: "helper:statusGet",
   HELPER_SETTINGS_UPDATE: "helper:settingsUpdate",
@@ -20,6 +22,48 @@ export const MESSAGE = Object.freeze({
   SETTINGS_GET: "settings:get",
   SETTINGS_UPDATE: "settings:update"
 });
+
+export const REDOWNLOAD_TARGETS_KEY = "redownloadTargets";
+export const REDOWNLOAD_TARGET_TTL_MS = 24 * 60 * 60 * 1000;
+export const REDOWNLOAD_PAGE_LIMIT = 5;
+
+export function canRedownload(job) {
+  return job?.status === "missing" && (job.inputMode === "direct" || job.inputMode === "browser");
+}
+
+export function redownloadOutput(job) {
+  const path = job.outputPath || "";
+  const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const basename = path.slice(separator + 1);
+  const dot = basename.lastIndexOf(".");
+  // Keep the separator for a POSIX root or a Windows drive root.
+  const root = separator === 0 || (separator === 2 && path[1] === ":");
+  return {
+    filename: dot > 0 ? basename.slice(0, dot) : basename,
+    downloadDir: job.downloadDir || path.slice(0, root ? separator + 1 : Math.max(0, separator)),
+    extension: dot > 0 ? basename.slice(dot + 1) : ""
+  };
+}
+
+export function urlPath(value) {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return "";
+  }
+}
+
+export function findRedownloadTarget(targets, pageUrl, mediaUrls, now = Date.now()) {
+  if (!pageUrl) return null;
+  const candidates = targets.filter((target) => target.sourcePageUrl === pageUrl &&
+    now - target.savedAt < REDOWNLOAD_TARGET_TTL_MS);
+  if (candidates.length === 1) return candidates[0];
+
+  const paths = new Set(mediaUrls.map(urlPath).filter(Boolean));
+  const matching = candidates.filter((target) => paths.has(target.urlPath));
+  return matching.length === 1 ? matching[0] : null;
+}
 
 export const DEFAULT_SETTINGS = Object.freeze({
   minSizeBytes: 1024 * 1024,
