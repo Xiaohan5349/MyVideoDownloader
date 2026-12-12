@@ -2,10 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   addUniqueMedia,
+  canRedownload,
   classifyMedia,
   estimateBytes,
   fallbackBandwidthForQuality,
   ffmpegCommand,
+  findRedownloadTarget,
+  fpsLabel,
   highlightRanges,
   mergeSettings,
   siteKey,
@@ -14,9 +17,45 @@ import {
   normalizeMediaItem,
   parseDashManifest,
   parseHlsManifest,
+  redownloadOutput,
   sanitizeFilename,
   sortMediaByQuality
 } from "../src/shared.js";
+
+test("only removed direct and browser jobs can be re-downloaded", () => {
+  assert.equal(canRedownload({ status: "missing", inputMode: "direct" }), true);
+  assert.equal(canRedownload({ status: "missing", inputMode: "browser" }), true);
+  assert.equal(canRedownload({ status: "missing", inputMode: "bilibili" }), false);
+  assert.equal(canRedownload({ status: "completed", inputMode: "direct" }), false);
+});
+
+test("re-download output keeps the original base name and folder", () => {
+  assert.deepEqual(redownloadOutput({ outputPath: "C:\\Videos\\Clip one.mp4" }), {
+    filename: "Clip one", downloadDir: "C:\\Videos", extension: "mp4"
+  });
+  assert.deepEqual(redownloadOutput({ outputPath: "/v/a.b.webm", downloadDir: "/x" }), {
+    filename: "a.b", downloadDir: "/x", extension: "webm"
+  });
+  assert.equal(redownloadOutput({ outputPath: "C:\\Clip.mp4" }).downloadDir, "C:\\");
+  assert.equal(redownloadOutput({ outputPath: "/Clip.mp4" }).downloadDir, "/");
+});
+
+test("re-download targets match the selected variant path or a lone target on the page", () => {
+  const now = Date.now();
+  const sourcePageUrl = "https://site.example/watch";
+  const first = { jobId: "first", sourcePageUrl, urlPath: "https://site.example/360.m3u8", savedAt: now };
+  const second = { jobId: "second", sourcePageUrl, urlPath: "https://site.example/720.m3u8", savedAt: now };
+  const master = "https://site.example/master.m3u8";
+  const variant = `${second.urlPath}?signature=fresh`;
+
+  assert.equal(findRedownloadTarget([first, second], sourcePageUrl, [master, variant], now), second);
+  assert.equal(findRedownloadTarget([first, second], sourcePageUrl, [master], now), null);
+  assert.equal(findRedownloadTarget([first, second], sourcePageUrl, [first.urlPath, variant], now), null);
+  assert.equal(findRedownloadTarget([first, second], sourcePageUrl, ["invalid URL"], now), null);
+  assert.equal(findRedownloadTarget([first], sourcePageUrl, [master], now), first);
+  assert.equal(findRedownloadTarget([first], sourcePageUrl, [master], now + 24 * 60 * 60 * 1000 + 1), null);
+  assert.equal(findRedownloadTarget([first], "https://site.example/other", [master], now), null);
+});
 
 test("classifyMedia detects direct URLs and manifests", () => {
   assert.deepEqual(classifyMedia("https://example.com/video.mp4"), { extension: "mp4", kind: "direct" });
@@ -37,6 +76,25 @@ test("normalizeMediaItem keeps a validated type for extensionless signed media U
   assert.equal(item.extension, "mp4");
   assert.equal(item.kind, "direct");
   assert.equal(item.quality, "720p");
+});
+
+test("normalizeMediaItem and addUniqueMedia keep finite frame rates", () => {
+  const media = { url: "https://site.example/clip.mp4" };
+  assert.equal(normalizeMediaItem({ ...media, fps: 29.97 }).fps, 29.97);
+  for (const fps of [undefined, "30", Infinity, NaN]) {
+    assert.equal(normalizeMediaItem({ ...media, fps }).fps, null);
+  }
+  const first = addUniqueMedia([], [{ ...media, fps: 29.97 }]);
+  assert.equal(addUniqueMedia(first, [media])[0].fps, 29.97);
+  assert.equal(addUniqueMedia(first, [{ ...media, fps: 60 }])[0].fps, 60);
+});
+
+test("fpsLabel rounds positive frame rates and omits unknown values", () => {
+  assert.equal(fpsLabel(59.94), "60fps");
+  assert.equal(fpsLabel("29.97"), "30fps");
+  for (const fps of [undefined, null, 0, -1, "invalid"]) {
+    assert.equal(fpsLabel(fps), "");
+  }
 });
 
 test("sanitizeFilename strips invalid path characters and adds extension", () => {
@@ -166,6 +224,19 @@ test("parseHlsManifest extracts variants and DRM state", () => {
   assert.equal(parsed.variants[2].quality, "1080p");
 });
 
+test("parseHlsManifest reads valid variant frame rates", () => {
+  const parsed = parseHlsManifest([
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2500000,FRAME-RATE=59.940",
+    "high.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=1400000",
+    "mid.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=800000,FRAME-RATE=invalid",
+    "low.m3u8"
+  ].join("\n"), "https://site.example/master.m3u8");
+  assert.deepEqual(parsed.variants.map((variant) => variant.fps), [59.94, null, null]);
+});
+
 test("parseHlsManifest reads media playlist duration for estimates", () => {
   const parsed = parseHlsManifest("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:6.5,\nseg1.ts");
   assert.equal(parsed.durationSeconds, 10.5);
@@ -210,7 +281,8 @@ test("parseDashManifest extracts representations and DRM state", () => {
   assert.deepEqual(parsed.variants[0], {
     url: "https://cdn.example.com/stream.mpd",
     quality: "720p",
-    bandwidth: 1200000
+    bandwidth: 1200000,
+    fps: null
   });
 });
 

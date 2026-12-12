@@ -10,6 +10,8 @@ export const MESSAGE = Object.freeze({
   DOWNLOADS_JOB_CANCEL: "downloads:jobCancel",
   DOWNLOADS_JOB_RESUME: "downloads:jobResume",
   DOWNLOADS_JOBS_RESUME_ALL: "downloads:jobsResumeAll",
+  DOWNLOADS_JOBS_REDOWNLOAD: "downloads:jobsRedownload",
+  REDOWNLOAD_OPEN_PAGES: "downloads:redownloadOpenPages",
   DOWNLOADS_JOBS_CLEAR_MISSING: "downloads:jobClearMissing",
   HELPER_STATUS_GET: "helper:statusGet",
   HELPER_SETTINGS_UPDATE: "helper:settingsUpdate",
@@ -20,6 +22,48 @@ export const MESSAGE = Object.freeze({
   SETTINGS_GET: "settings:get",
   SETTINGS_UPDATE: "settings:update"
 });
+
+export const REDOWNLOAD_TARGETS_KEY = "redownloadTargets";
+export const REDOWNLOAD_TARGET_TTL_MS = 24 * 60 * 60 * 1000;
+export const REDOWNLOAD_PAGE_LIMIT = 5;
+
+export function canRedownload(job) {
+  return job?.status === "missing" && (job.inputMode === "direct" || job.inputMode === "browser");
+}
+
+export function redownloadOutput(job) {
+  const path = job.outputPath || "";
+  const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const basename = path.slice(separator + 1);
+  const dot = basename.lastIndexOf(".");
+  // Keep the separator for a POSIX root or a Windows drive root.
+  const root = separator === 0 || (separator === 2 && path[1] === ":");
+  return {
+    filename: dot > 0 ? basename.slice(0, dot) : basename,
+    downloadDir: job.downloadDir || path.slice(0, root ? separator + 1 : Math.max(0, separator)),
+    extension: dot > 0 ? basename.slice(dot + 1) : ""
+  };
+}
+
+export function urlPath(value) {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return "";
+  }
+}
+
+export function findRedownloadTarget(targets, pageUrl, mediaUrls, now = Date.now()) {
+  if (!pageUrl) return null;
+  const candidates = targets.filter((target) => target.sourcePageUrl === pageUrl &&
+    now - target.savedAt < REDOWNLOAD_TARGET_TTL_MS);
+  if (candidates.length === 1) return candidates[0];
+
+  const paths = new Set(mediaUrls.map(urlPath).filter(Boolean));
+  const matching = candidates.filter((target) => paths.has(target.urlPath));
+  return matching.length === 1 ? matching[0] : null;
+}
 
 export const DEFAULT_SETTINGS = Object.freeze({
   minSizeBytes: 1024 * 1024,
@@ -224,6 +268,7 @@ export function normalizeMediaItem(input, fallback = {}) {
     frameId: Number.isInteger(input.frameId) && input.frameId >= 0 ? input.frameId : null,
     tabId: Number.isInteger(input.tabId) && input.tabId >= 0 ? input.tabId : null,
     quality: input.quality || inferQualityLabel(input.url) || "",
+    fps: Number.isFinite(input.fps) ? input.fps : null,
     size: Number.isFinite(input.size) ? input.size : null,
     estimatedSize: Number.isFinite(input.estimatedSize) ? input.estimatedSize : null,
     sizeSource: input.sizeSource || "",
@@ -266,6 +311,7 @@ function mergeMediaItems(previous, incoming) {
     frameId: incoming.frameId ?? previous.frameId,
     tabId: incoming.tabId ?? previous.tabId,
     quality: incoming.quality || previous.quality || "",
+    fps: incoming.fps ?? previous.fps,
     size: incoming.size ?? previous.size ?? null,
     estimatedSize: incoming.estimatedSize || previous.estimatedSize || null,
     sizeSource: incoming.sizeSource || previous.sizeSource || "",
@@ -291,9 +337,12 @@ export function parseHlsManifest(text = "", manifestUrl = "") {
       continue;
     }
     if (line.startsWith("#EXT-X-STREAM-INF")) {
+      const frameRate = readAttribute(line, "FRAME-RATE");
+      const fps = /^[\d.]+$/.test(frameRate) ? Number(frameRate) : 0;
       pendingVariant = {
         bandwidth: readAttribute(line, "BANDWIDTH"),
-        resolution: readAttribute(line, "RESOLUTION")
+        resolution: readAttribute(line, "RESOLUTION"),
+        fps: Number.isFinite(fps) && fps > 0 ? Number(fps.toFixed(2)) : null
       };
       continue;
     }
@@ -302,6 +351,7 @@ export function parseHlsManifest(text = "", manifestUrl = "") {
         url: resolveUrl(line, manifestUrl),
         quality: qualityLabel(pendingVariant.resolution, pendingVariant.bandwidth),
         bandwidth: pendingVariant.bandwidth ? Number(pendingVariant.bandwidth) : null,
+        fps: pendingVariant.fps,
         estimatedSize: null,
         durationSeconds: null
       });
@@ -337,6 +387,10 @@ export function inferQualityLabel(value = "") {
 
 // Video qualities only (audio tracks are paired automatically), best first.
 export { listDashVariants as parseDashManifest } from "./dash-browser.js";
+
+export function fpsLabel(fps) {
+  return Number(fps) > 0 ? `${Math.round(fps)}fps` : "";
+}
 
 function readAttribute(line, key) {
   const match = line.match(new RegExp(`${key}=([^,]+)`, "i"));

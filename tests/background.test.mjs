@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MESSAGE = {
   MEDIA_ADD_DETECTED: "media:addDetected",
+  STREAM_VARIANTS_GET: "streams:getVariants",
   DOWNLOADS_START: "downloads:start",
   DOWNLOADS_JOBS_CLEAR_MISSING: "downloads:jobClearMissing",
 };
@@ -388,7 +389,7 @@ test("a resolution probe that never answers does not cost the size", async (t) =
   assert.equal(response.items[0].quality, "");
 });
 
-test("a probed HLS playlist also gets a size estimate from its quality", async () => {
+test("a probed HLS playlist gets its frame rate and a size estimate from its quality", async () => {
   await mock.storage.local.set({
     "tabMedia:10": [{
       id: "https://site.example::https://cdn.example.com/single.m3u8",
@@ -408,12 +409,32 @@ test("a probed HLS playlist also gets a size estimate from its quality", async (
   });
   // 100 s media playlist without RESOLUTION.
   mock.tabs.sendMessageResult = { ok: true, text: "#EXTM3U\n#EXTINF:100,\na.ts\n#EXT-X-ENDLIST" };
-  globalThis.fetch = async () => Response.json({ ok: true, width: 1280, height: 720, quality: "720p" });
+  globalThis.fetch = async (url) => {
+    assert.equal(String(url), "http://127.0.0.1:8765/probe-quality");
+    return Response.json({ ok: true, width: 1280, height: 720, quality: "720p", fps: 29.97 });
+  };
 
   const response = await sendRuntimeMessage({ type: "media:getForTab", tabId: 10 });
   assert.equal(response.items[0].quality, "720p");
+  assert.equal(response.items[0].fps, 29.97);
   assert.equal(response.items[0].estimatedSize, 35_000_000); // 100 s × 2.8 Mbps
   assert.equal(response.items[0].sizeSource, "estimated");
+});
+
+test("STREAM_VARIANTS_GET preserves frame rates after inspecting HLS child playlists", async (t) => {
+  const url = "https://site.example/master.m3u8";
+  const master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,FRAME-RATE=59.940\nchild.m3u8";
+  const child = "#EXTM3U\n#EXTINF:10,\nseg.ts\n#EXT-X-ENDLIST";
+  const manifests = t.mock.method(chrome.tabs, "sendMessage", async (_tabId, message) => ({
+    ok: true, text: message.url === url ? master : child
+  }));
+  const probe = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  const response = await sendRuntimeMessage({ type: MESSAGE.STREAM_VARIANTS_GET, item: { url, tabId: 10 } });
+  assert.equal(response.ok, true);
+  assert.equal(manifests.mock.callCount(), 2);
+  assert.equal(probe.mock.callCount(), 0);
+  assert.equal(response.variants[0].durationSeconds, 10);
+  assert.equal(response.variants[0].fps, 59.94);
 });
 
 test("MEDIA_GET_FOR_TAB keeps same-title direct media with different URLs", async () => {
@@ -1530,4 +1551,236 @@ test("HELPER_STATUS_GET filters by site, alone or with a query, and passes the s
 
   await sendRuntimeMessage({ type: "helper:statusGet", query: "ep1", site: "site.example" });
   assert.ok(state.urls.some((href) => href.endsWith("/jobs?limit=50&q=ep1&site=site.example")));
+});
+
+// ─── Re-download removed jobs ───
+
+const REMOVED_DIRECT_JOB = {
+  id: "removed-direct",
+  status: "missing",
+  inputMode: "direct",
+  url: "https://site.example/media/clip.mp4",
+  sourcePageUrl: "https://site.example/watch",
+  outputPath: "D:/Videos/Clip.mp4",
+  downloadDir: "D:/Videos",
+  startedAt: "2026-12-01T00:00:00.000Z",
+};
+
+const REMOVED_STREAM_JOB = {
+  ...REMOVED_DIRECT_JOB,
+  id: "removed-stream",
+  inputMode: "browser",
+  url: "https://site.example/media/720.m3u8?signature=old",
+};
+
+function mockRemovedJobs(jobs, { download, redownloadable = 7, filteredRedownloadable = 3 } = {}) {
+  const calls = [];
+  const history = new Map(jobs.map((job) => [job.id, job]));
+  globalThis.fetch = async (input, options = {}) => {
+    const { pathname, search } = new URL(input);
+    const body = options.body ? JSON.parse(options.body) : undefined;
+    calls.push({ path: pathname + search, method: options.method || "GET", body });
+    if (pathname === "/jobs") {
+      const count = search.includes("q=") || search.includes("site=") ? filteredRedownloadable : redownloadable;
+      return Response.json({ jobs: [...history.values()], redownloadable: count });
+    }
+    if (pathname === "/auth") return Response.json({ ok: true, token: "token-redownload" });
+    if (pathname === "/health") return Response.json({ ok: true });
+    if (pathname === "/download") return download ? download(body) : Response.json({ job: { id: "new-1" } });
+    if (pathname.startsWith("/jobs/")) {
+      const [, , jobId, action] = pathname.split("/");
+      if (action === "history" && options.method === "DELETE" && history.delete(jobId)) return Response.json({ ok: true });
+      const job = history.get(jobId);
+      if (job) return Response.json(job);
+      return Response.json({ error: "JOB_NOT_FOUND" }, { status: 404 });
+    }
+    throw new Error(`unexpected fetch ${input}`);
+  };
+  return calls;
+}
+
+test("re-downloading a removed direct file starts it in its old folder and forgets the old record", async () => {
+  const job = REMOVED_DIRECT_JOB;
+  const calls = mockRemovedJobs([job]);
+
+  const result = await sendRuntimeMessage({ type: "downloads:jobsRedownload", jobIds: [job.id] });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.started, 1);
+  assert.ok(calls.some((call) => call.path === `/jobs/${job.id}`));
+  const { body } = calls.find((call) => call.path === "/download");
+  assert.equal(body.filename, "Clip");
+  assert.equal(body.downloadDir, "D:/Videos");
+  assert.equal(body.url, job.url);
+  assert.deepEqual(calls.filter((call) => call.method === "DELETE").map((call) => call.path), [`/jobs/${job.id}/history`]);
+  assert.equal(mock.sessionData.watchedJobs["new-1"], "running");
+});
+
+test("re-downloading a removed DASH job sends its old folder and quality to offscreen", async () => {
+  const job = { ...REMOVED_STREAM_JOB, streamKind: "dash", quality: "1080p", url: "https://site.example/media/manifest" };
+  enableOffscreen();
+  mock.runtime.offscreenResponse = { ok: true, helperJob: { id: "new-stream" } };
+  const calls = mockRemovedJobs([job]);
+
+  const result = await sendRuntimeMessage({ type: "downloads:jobsRedownload", jobIds: [job.id] });
+
+  assert.equal(result.started, 1);
+  const [{ payload }] = offscreenStarts();
+  assert.equal(payload.filename, "Clip");
+  assert.equal(payload.downloadDir, "D:/Videos");
+  assert.equal(payload.manifestUrl, job.url);
+  assert.equal(payload.quality, "1080p");
+  assert.deepEqual(calls.filter((call) => call.method === "DELETE").map((call) => call.path), [`/jobs/${job.id}/history`]);
+});
+
+test("overlapping row and batch re-downloads start a removed job only once", async () => {
+  const job = REMOVED_DIRECT_JOB;
+  const calls = mockRemovedJobs([job]);
+
+  const [row, batch] = await Promise.all([
+    sendRuntimeMessage({ type: "downloads:jobsRedownload", jobIds: [job.id] }),
+    sendRuntimeMessage({ type: "downloads:jobsRedownload" }),
+  ]);
+
+  assert.equal(row.started, 1);
+  assert.equal(batch.started, 0);
+  assert.equal(calls.filter((call) => call.path === "/download").length, 1);
+});
+
+test("a removed stream that cannot start is remembered and its page opened once", async () => {
+  const first = REMOVED_STREAM_JOB;
+  const second = { ...first, id: "removed-stream-2", url: "https://site.example/media/alt.m3u8" };
+  const calls = mockRemovedJobs([first, second]);
+  enableOffscreen();
+  mock.runtime.offscreenResponse = { ok: false, error: "BROWSER_BLOCKED: HTTP 403" };
+  mock.tabs.queryResult = [];
+
+  const result = await sendRuntimeMessage({ type: "downloads:jobsRedownload", jobIds: [first.id, second.id] });
+
+  assert.deepEqual(result, { ok: true, started: 0, needPage: 2, pages: [first.sourcePageUrl], opened: true });
+  assert.deepEqual(mock.tabs.createCalls, [{ url: first.sourcePageUrl }]);
+  assert.deepEqual(mock.data.redownloadTargets.map(({ savedAt, ...target }) => target), [
+    { jobId: first.id, sourcePageUrl: first.sourcePageUrl, urlPath: "https://site.example/media/720.m3u8", filename: "Clip", downloadDir: "D:/Videos" },
+    { jobId: second.id, sourcePageUrl: second.sourcePageUrl, urlPath: second.url, filename: "Clip", downloadDir: "D:/Videos" },
+  ]);
+  assert.ok(mock.data.redownloadTargets.every((target) => Number.isFinite(target.savedAt)));
+  assert.equal(calls.some((call) => call.method === "DELETE" || call.path === "/download"), false);
+});
+
+test("more than five pages are returned instead of opened", async () => {
+  const jobs = Array.from({ length: 6 }, (_, index) => ({
+    ...REMOVED_STREAM_JOB,
+    id: `removed-${index}`,
+    sourcePageUrl: `https://site.example/watch/${index}`,
+  }));
+  mockRemovedJobs(jobs);
+  mock.tabs.queryResult = [];
+
+  const result = await sendRuntimeMessage({ type: "downloads:jobsRedownload" });
+
+  assert.equal(result.opened, false);
+  assert.deepEqual(result.pages, jobs.map((job) => job.sourcePageUrl));
+  assert.deepEqual(mock.tabs.createCalls, []);
+
+  const opened = await sendRuntimeMessage({ type: "downloads:redownloadOpenPages", pages: result.pages });
+  assert.deepEqual(opened, { ok: true, opened: 6 });
+  assert.deepEqual(mock.tabs.createCalls, result.pages.map((url) => ({ url })));
+});
+
+test("without job ids the batch asks the helper for the filtered removed jobs", async () => {
+  const job = REMOVED_DIRECT_JOB;
+  const newer = { ...job, id: "newer", url: "https://site.example/media/newer.mp4", startedAt: "2026-12-02T00:00:00.000Z" };
+  const recent = Array.from({ length: 20 }, (_, index) => ({ ...job, id: `recent-${index}`, status: "completed" }));
+  const calls = mockRemovedJobs([
+    ...recent, newer, { ...job, id: "bilibili", inputMode: "bilibili" }, job,
+  ]);
+
+  const result = await sendRuntimeMessage({ type: "downloads:jobsRedownload", query: "clip", site: "site.example" });
+
+  assert.equal(result.started, 2);
+  assert.ok(calls.some((call) => call.path === "/jobs?limit=500&q=clip&site=site.example"));
+  assert.deepEqual(calls.filter((call) => call.path === "/download").map((call) => call.body.url), [job.url, newer.url]);
+  assert.deepEqual(calls.filter((call) => call.method === "DELETE").map((call) => call.path), [`/jobs/${job.id}/history`, `/jobs/${newer.id}/history`]);
+});
+
+test("a batch stops when the helper goes offline", async () => {
+  const job = REMOVED_DIRECT_JOB;
+  const calls = mockRemovedJobs([job, { ...job, id: "unreached" }], {
+    download: () => { throw new TypeError("fetch failed"); },
+  });
+
+  const result = await sendRuntimeMessage({ type: "downloads:jobsRedownload" });
+
+  assert.deepEqual(result, { ok: false, started: 0, needPage: 0, pages: [], opened: false, error: "HELPER_OFFLINE" });
+  assert.equal(calls.filter((call) => call.path === "/download").length, 1);
+  assert.equal(mock.data.redownloadTargets, undefined);
+  assert.deepEqual(mock.tabs.createCalls, []);
+});
+
+test("a batch that goes offline does not save earlier page fallbacks", async () => {
+  const job = REMOVED_DIRECT_JOB;
+  const failed = { ...job, id: "expired", url: "https://site.example/media/expired.mp4" };
+  mockRemovedJobs([failed, job], {
+    download: (body) => {
+      if (body.url === failed.url) return Response.json({ error: "SERVER_PROTECTED_UNSUPPORTED" }, { status: 403 });
+      throw new TypeError("fetch failed");
+    },
+  });
+
+  const result = await sendRuntimeMessage({ type: "downloads:jobsRedownload" });
+
+  assert.equal(result.error, "HELPER_OFFLINE");
+  assert.equal(mock.data.redownloadTargets, undefined);
+  assert.deepEqual(mock.tabs.createCalls, []);
+});
+
+test("a removed stream reporting helper offline stops without trying the page", async () => {
+  enableOffscreen();
+  mock.runtime.offscreenResponse = { ok: false, error: "HELPER_OFFLINE" };
+  const calls = mockRemovedJobs([REMOVED_STREAM_JOB]);
+
+  const result = await sendRuntimeMessage({ type: "downloads:jobsRedownload" });
+
+  assert.equal(result.error, "HELPER_OFFLINE");
+  assert.equal(calls.some((call) => call.path === "/auth"), false);
+  assert.equal(mock.data.redownloadTargets, undefined);
+  assert.deepEqual(mock.tabs.createCalls, []);
+});
+
+test("a download confirmed with replacesJobId forgets the old record and its target", async () => {
+  const job = REMOVED_DIRECT_JOB;
+  const target = { jobId: job.id, savedAt: Date.now() };
+  const keep = { jobId: "other", savedAt: Date.now() };
+  const expired = { jobId: "expired", savedAt: Date.now() - 25 * 60 * 60 * 1000 };
+  mock.data.redownloadTargets = [target, keep, expired];
+  let success = false;
+  const calls = mockRemovedJobs([job], {
+    download: () => success ? Response.json({ job: { id: "new-1" } }) : Response.json({ error: "DOWNLOAD_FAILED" }, { status: 400 }),
+  });
+  const message = {
+    type: MESSAGE.DOWNLOADS_START,
+    item: { ...DIRECT_ITEM, url: job.url, sourcePageUrl: job.sourcePageUrl },
+    output: { filename: "Clip", downloadDir: job.downloadDir, replacesJobId: job.id },
+  };
+
+  assert.equal((await sendRuntimeMessage(message)).ok, false);
+  assert.deepEqual(mock.data.redownloadTargets, [target, keep, expired]);
+  assert.equal(calls.some((call) => call.method === "DELETE"), false);
+
+  success = true;
+  assert.equal((await sendRuntimeMessage(message)).ok, true);
+  assert.deepEqual(mock.data.redownloadTargets, [keep]);
+  assert.deepEqual(calls.filter((call) => call.method === "DELETE").map((call) => call.path), [`/jobs/${job.id}/history`]);
+  assert.ok(calls.filter((call) => call.path === "/download").every((call) => !("replacesJobId" in call.body)));
+});
+
+test("HELPER_STATUS_GET reports the re-downloadable count for the current filter", async () => {
+  const calls = mockRemovedJobs([]);
+
+  const plain = await sendRuntimeMessage({ type: "helper:statusGet" });
+  const filtered = await sendRuntimeMessage({ type: "helper:statusGet", site: "site.example" });
+
+  assert.ok(calls.some((call) => call.path === "/jobs?limit=200"));
+  assert.equal(plain.redownloadable, 7);
+  assert.equal(filtered.redownloadable, 3);
 });

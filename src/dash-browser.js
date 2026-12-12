@@ -12,7 +12,7 @@ export function isDashManifest(text = "") {
 
 /**
  * Lists the video qualities an MPD offers, best first, for the popup.
- * Returns { hasDrm, durationSeconds, variants: [{ url, quality, bandwidth }] }.
+ * Returns { hasDrm, durationSeconds, variants: [{ url, quality, bandwidth, fps }] }.
  */
 export function listDashVariants(text = "", manifestUrl = "") {
   const hasDrm = /<ContentProtection\b/i.test(text);
@@ -32,7 +32,7 @@ export function listDashVariants(text = "", manifestUrl = "") {
     if (!quality) continue;
     const previous = byQuality.get(quality);
     if (!previous || rep.bandwidth > previous.bandwidth) {
-      byQuality.set(quality, { url: manifestUrl, quality, bandwidth: rep.bandwidth || null });
+      byQuality.set(quality, { url: manifestUrl, quality, bandwidth: rep.bandwidth || null, fps: rep.fps });
     }
   }
   const variants = [...byQuality.values()].sort((a, b) => parseInt(b.quality, 10) - parseInt(a.quality, 10));
@@ -149,6 +149,7 @@ function collectRepresentations(period, type) {
         bandwidth: Number(rep.attrs.bandwidth) || 0,
         width,
         height,
+        fps: parseFrameRate(rep.attrs.frameRate ?? set.attrs.frameRate),
         lang: rep.attrs.lang || set.attrs.lang || "",
         set,
         node: rep
@@ -156,6 +157,13 @@ function collectRepresentations(period, type) {
     }
   }
   return reps;
+}
+
+function parseFrameRate(value = "") {
+  const [numerator, denominator = "1", extra] = value.split("/");
+  const fps = Number(numerator) / Number(denominator);
+  if (extra !== undefined || !Number.isFinite(fps) || fps <= 0) return null;
+  return Number(fps.toFixed(2));
 }
 
 function buildTrack(type, rep, periodBase, periodSeconds) {

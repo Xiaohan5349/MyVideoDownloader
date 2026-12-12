@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -12,7 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Set env vars BEFORE dynamic import so server.js skips auto-listen
 process.env.NODE_ENV = "test";
 process.env.PORT = "0"; // Random port
-process.env.DOWNLOAD_DIR = path.join(__dirname, "..", "helper", "test-downloads");
+process.env.DOWNLOAD_DIR = await mkdtemp(path.join(tmpdir(), "ds-video-test-downloads-"));
 process.env.CONFIG_PATH = path.join(process.env.DOWNLOAD_DIR, "helper-settings.json");
 process.env.JOBS_PATH = path.join(process.env.DOWNLOAD_DIR, "helper-jobs.json");
 // Small chunks so a few KB of test data spreads over several range requests.
@@ -29,7 +30,6 @@ let baseUrl;
 
 describe("server.js HTTP API", () => {
   before(async () => {
-    await mkdir(process.env.DOWNLOAD_DIR, { recursive: true });
     await new Promise((resolve) => {
       server.listen(0, "127.0.0.1", () => {
         const addr = server.address();
@@ -49,7 +49,7 @@ describe("server.js HTTP API", () => {
         await rm(job.tempDir, { recursive: true, force: true });
       }
     }
-    await rm(process.env.DOWNLOAD_DIR, { recursive: true, force: true });
+    await rm(process.env.DOWNLOAD_DIR, { recursive: true, force: true, maxRetries: 3 });
   });
 
 // Helper to make HTTP requests
@@ -98,6 +98,31 @@ it("GET /jobs returns empty array initially", async () => {
   assert.equal(res.status, 200);
   assert.equal(res.body.ok, true);
   assert.ok(Array.isArray(res.body.jobs));
+});
+
+it("GET /jobs counts re-downloadable removed jobs after filtering", async () => {
+  const fixtures = [
+    { id: "removed-direct", inputMode: "direct", site: "site.example", filename: "Sample clip.mp4" },
+    { id: "removed-stream", inputMode: "browser", site: "site.example", filename: "Sample stream.mp4" },
+    { id: "removed-bilibili", inputMode: "bilibili", site: "site.example", filename: "Another clip.mp4" },
+    { id: "removed-other", inputMode: "direct", site: "other.example", filename: "Other clip.mp4" }
+  ];
+  for (const { id, inputMode, site, filename } of fixtures) {
+    jobs.set(id, { id, status: "missing", inputMode, sourcePageUrl: `https://${site}/watch`,
+      outputPath: path.join(process.env.DOWNLOAD_DIR, filename), fileExists: false });
+  }
+  try {
+    assert.equal((await fetchJson("/jobs")).body.redownloadable, 3);
+    const page = await fetchJson("/jobs?site=site.example&limit=1&offset=1");
+    assert.equal(page.body.jobs.length, 1);
+    assert.equal(page.body.redownloadable, 2);
+    assert.equal((await fetchJson("/jobs?site=site.example&q=clip")).body.redownloadable, 1);
+
+    jobs.get("removed-other").status = "failed";
+    assert.equal((await fetchJson("/jobs")).body.redownloadable, 2);
+  } finally {
+    for (const { id } of fixtures) jobs.delete(id);
+  }
 });
 
 it("GET / returns a minimal offline status page", async () => {
@@ -230,7 +255,49 @@ it("POST /probe-quality rejects a non-http URL", async () => {
 it("POST /probe-quality answers with an empty quality when the stream cannot be read", async () => {
   const res = await fetchJson("/probe-quality", { method: "POST", body: { url: "http://127.0.0.1:1/missing.mp4", kind: "direct" } });
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body, { ok: true, width: null, height: null, quality: "" });
+  assert.deepEqual(res.body, { ok: true, width: null, height: null, quality: "", fps: null });
+});
+
+it("POST /probe-quality returns the frame rate of a video", async (t) => {
+  const media = await bilibiliMedia();
+  if (!media) return t.skip("ffmpeg is not installed");
+  const video = await startUpstream(media.video);
+  try {
+    const res = await fetchJson("/probe-quality", { method: "POST", body: { url: video.url, kind: "direct" } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.fps, 10);
+  } finally {
+    await closeUpstreams(video);
+  }
+});
+
+it("POST /inspect returns valid HLS variant frame rates", async () => {
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2500000,FRAME-RATE=59.940",
+    "high.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=1400000",
+    "mid.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=800000,FRAME-RATE=invalid",
+    "low.m3u8"
+  ].join("\n");
+  const stream = await startUpstream(Buffer.from("#EXTM3U\n#EXTINF:10,\nseg.ts\n#EXT-X-ENDLIST"), {
+    onRequest(req, res) {
+      if (req.url !== "/master.m3u8") return false;
+      res.end(master);
+      return true;
+    }
+  });
+  try {
+    const url = new URL("/master.m3u8", stream.url);
+    const res = await fetchJson("/inspect", { method: "POST", body: { url: url.href, kind: "hls" } });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.variants.map(({ fps, durationSeconds }) => [fps, durationSeconds]), [
+      [59.94, 10], [null, 10], [null, 10]
+    ]);
+  } finally {
+    await closeUpstreams(stream);
+  }
 });
 
 it("POST /download with missing URL returns 400", async () => {
@@ -758,11 +825,11 @@ it("POST /settings with invalid dir returns 400", async () => {
 });
 
 it("POST /settings with valid dir returns 200", async () => {
-  const tmpDir = path.join(__dirname, "..", "helper", "test-downloads");
+  const tmpDir = process.env.DOWNLOAD_DIR;
   const res = await fetchJson("/settings", { method: "POST", body: { downloadDir: tmpDir } });
   assert.equal(res.status, 200);
   assert.equal(res.body.ok, true);
-  assert.ok(res.body.settings.downloadDir.includes("test-downloads"));
+  assert.equal(res.body.settings.downloadDir, tmpDir);
 });
 
 // ─── Pick Folder ───
@@ -1581,6 +1648,7 @@ it("a finished Bilibili job records the output's resolution and bitrate", async 
     assert.equal(listed.media.height, 64);
     assert.equal(listed.media.codec, "mpeg4");
     assert.ok(listed.media.bitrate > 0, JSON.stringify(listed.media));
+    assert.equal(listed.media.fps, 10);
     assert.ok(listed.media.probedAt > 0);
   } finally {
     await closeUpstreams(video, audio);
@@ -1639,6 +1707,33 @@ it("backfillJobMedia probes old completed jobs once", async (t) => {
   } finally {
     jobs.delete(old.id);
     jobs.delete(deleted.id);
+  }
+});
+
+it("backfillJobMedia adds the frame rate to jobs probed before fps existed", async (t) => {
+  const media = await bilibiliMedia();
+  if (!media) return t.skip("ffmpeg is not installed");
+  const file = path.join(process.env.DOWNLOAD_DIR, "old-probed.mp4");
+  await writeFile(file, media.video);
+  const old = { id: "old-probed-job", status: "completed", outputPath: file,
+    media: { width: 64, height: 64, codec: "mpeg4", bitrate: 1, probedAt: 1 } };
+  const failed = { ...old, id: "old-failed-probe", media: { failed: true, probedAt: 1 } };
+  const soundOnly = { ...old, id: "old-sound-only-probe", media: { noVideo: true, probedAt: 1 } };
+  const unknownRate = { ...old, id: "old-unknown-rate", media: { ...old.media, fps: null } };
+  const fixtures = [old, failed, soundOnly, unknownRate];
+  for (const job of fixtures) jobs.set(job.id, job);
+  try {
+    await serverModule.backfillJobMedia();
+    assert.equal(old.media.fps, 10);
+    assert.deepEqual(failed.media, { failed: true, probedAt: 1 });
+    assert.deepEqual(soundOnly.media, { noVideo: true, probedAt: 1 });
+    assert.equal(unknownRate.media.fps, null);
+    assert.equal(unknownRate.media.probedAt, 1);
+    const first = old.media.probedAt;
+    await serverModule.backfillJobMedia();
+    assert.equal(old.media.probedAt, first, "probed only once");
+  } finally {
+    for (const job of fixtures) jobs.delete(job.id);
   }
 });
 

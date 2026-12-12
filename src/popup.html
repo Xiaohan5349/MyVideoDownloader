@@ -90,6 +90,7 @@
             <button id="refreshHelperButton" class="small-button" type="button" data-i18n="btnRefresh">Refresh</button>
             <button id="clearMissingButton" class="small-button" type="button" data-i18n="btnClearMissing">Clear missing</button>
             <button id="resumeAllButton" class="small-button is-accent" type="button" hidden></button>
+            <button id="redownloadMissingButton" class="small-button is-accent" type="button" hidden></button>
             <div class="job-search-row">
               <input id="jobSearchInput" class="job-search" type="search" spellcheck="false" autocomplete="off"
                 data-i18n-placeholder="searchJobsPlaceholder" data-i18n-aria="searchJobsPlaceholder" placeholder="Search downloads: name, folder">
@@ -181,10 +182,11 @@
           </div>
           <div class="progress-bar" aria-hidden="true"><i></i></div>
           <div class="helper-job-meta"></div>
-          <div class="helper-job-path"></div>
+          <div class="helper-job-foot"><span class="helper-job-path"></span><span class="helper-job-date"></span></div>
           <div class="helper-job-actions">
             <button class="source-button" type="button" data-i18n="btnSource">Source</button>
             <button class="resume-button" type="button" data-i18n="btnResume">Resume</button>
+            <button class="redownload-button" type="button" data-i18n="btnRedownload" disabled>Re-download</button>
             <button class="browser-button" type="button" data-i18n="btnBrowserShort">Browser</button>
             <button class="cancel-button" type="button" data-i18n="btnStop">Stop</button>
             <button class="show-button" type="button" data-i18n="btnFolder">Open folder</button>

@@ -43,16 +43,21 @@ class FakeElement {
   }
   addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
   dispatch(type, event = {}) { for (const fn of this._listeners[type] || []) fn({ target: this, ...event }); }
+  setAttribute() {}
   querySelector(selector) {
+    if ([".variant-list", ".media-meta-row", ".helper-job-meta", ".helper-job-path", ".helper-job-date", ".redownload-button"].includes(selector)) {
+      this._queried ||= new Map();
+      if (!this._queried.has(selector)) {
+        this._queried.set(selector, new FakeElement(selector === ".redownload-button" ? "button" : "div"));
+      }
+      return this._queried.get(selector);
+    }
     if (selector === ".media-title") return new FakeElement("div");
     if (selector === ".media-kind") return new FakeElement("div");
-    if (selector === ".media-meta-row") return new FakeElement("div");
-    if (selector === ".variant-list") return new FakeElement("div");
     if (selector === ".job-status") return new FakeElement("div");
     if (selector === ".download-button") return new FakeElement("button");
     if (selector === ".helper-job-title") return new FakeElement("div");
     if (selector === ".helper-job-state") return new FakeElement("div");
-    if (selector === ".helper-job-meta") return new FakeElement("div");
     if (selector === ".helper-job-path") return new FakeElement("div");
     if (selector === ".source-button") return new FakeElement("button");
     if (selector === ".cancel-button") return new FakeElement("button");
@@ -113,6 +118,11 @@ const documentMock = {
   body: new FakeElement("body"),
   documentElement: new FakeElement("html"),
   activeElement: null,
+  // Document-level listeners (the dialogs' Escape key), so tests can press keys.
+  listeners: {},
+  addEventListener(type, fn) { (this.listeners[type] ||= new Set()).add(fn); },
+  removeEventListener(type, fn) { this.listeners[type]?.delete(fn); },
+  dispatch(type, event = {}) { for (const fn of [...(this.listeners[type] || [])]) fn(event); },
 };
 
 const timers = { setIntervalCalls: [], setTimeoutCalls: [] };
@@ -130,17 +140,30 @@ const chromeMock = {
     getURL(path) { return `https://mock.local/${path}`; },
     async sendMessage(message) {
       runtimeMessages.push(message);
-      if (message?.type === "settings:get") return { ok: true, settings: { minSizeBytes: 1048576, showUnsupported: true } };
+      if (message?.type === "settings:get") {
+        return { ok: true, settings: {
+          minSizeBytes: 1048576, showUnsupported: true, siteDownloadDirs: { "site.example": "C:\\Site defaults" }
+        } };
+      }
       if (message?.type === "media:getForTab") return { ok: true, items: [] };
       if (message?.type === "helper:statusGet") {
         return { ok: true, online: false, health: null, jobs: [], cachedJobs: [] };
       }
+      if (message?.type === "downloads:jobsRedownload") return { ok: true, started: 1, needPage: 0, pages: [], opened: true };
       return { ok: true };
     },
   },
   storage: {
     local: {
-      async get() { return {}; },
+      async get(key) {
+        if (key !== "redownloadTargets") return {};
+        return { redownloadTargets: [
+          { jobId: "old-stream", sourcePageUrl: "https://site.example", urlPath: "https://site.example/old/1080.m3u8",
+            filename: "Original stream", downloadDir: "C:\\Archive", savedAt: Date.now() },
+          { jobId: "other-stream", sourcePageUrl: "https://site.example", urlPath: "https://site.example/other/1080.m3u8",
+            filename: "Other stream", downloadDir: "C:\\Other", savedAt: Date.now() }
+        ] };
+      },
       async set() {},
     },
     onChanged: {
@@ -552,4 +575,283 @@ test("a finished job is marked with its quality grade", async () => {
     assert.equal(node("gone").dataset.grade, "0", "a deleted file shows as unknown");
     assert.equal(node("busy").dataset.grade, undefined, "no grade while downloading");
   });
+});
+
+test("the re-download button shows the helper's count and sends the current filter", async () => {
+  const button = getElement("#redownloadMissingButton");
+  const query = getElement("#jobSearchInput");
+  const site = getElement("#jobSiteSelect");
+  const original = chromeMock.runtime.sendMessage;
+  let online = true;
+  let redownloadable = 3;
+  chromeMock.runtime.sendMessage = async (message) => {
+    if (message.type === "helper:statusGet") {
+      return { ok: true, online, redownloadable, sites: [{ site: "site.example", count: 3 }] };
+    }
+    if (message.type === "downloads:jobsRedownload") {
+      runtimeMessages.push(message);
+      return { ok: true, started: 3, needPage: 0, pages: [], opened: true };
+    }
+    return original(message);
+  };
+  try {
+    await timers.setIntervalCalls[0].fn();
+    assert.equal(button.hidden, false);
+    assert.equal(button.textContent, "Re-download removed (3)");
+
+    query.value = "  a title  ";
+    site.value = "site.example";
+    button.click();
+    assert.equal(button.disabled, true);
+    await settle();
+    assert.equal(button.disabled, false);
+    assert.deepEqual(runtimeMessages.findLast((message) => message.type === "downloads:jobsRedownload"),
+      { type: "downloads:jobsRedownload", query: "a title", site: "site.example" });
+    assert.equal(getElement("#notice").textContent, "Started 3; 0 need their page");
+
+    redownloadable = 0;
+    await timers.setIntervalCalls[0].fn();
+    assert.equal(button.hidden, true);
+    online = false;
+    redownloadable = 3;
+    await timers.setIntervalCalls[0].fn();
+    assert.equal(button.hidden, true);
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+    query.value = "";
+    site.value = "";
+  }
+});
+
+test("a graded job shows its frame rate", async () => {
+  const media = { width: 1920, height: 1080, codec: "h264", bitrate: 8e6 };
+  const jobs = [
+    finishedJob("smooth", 1, { media: { ...media, fps: 59.94 } }),
+    finishedJob("no-rate", 2, { media: { ...media, fps: null } })
+  ];
+  await withHelperJobs(jobs, async () => {
+    await timers.setIntervalCalls[0].fn();
+    const meta = (id) => getElement("#helperJobs").children.find((node) => node.dataset.jobId === id)
+      .querySelector(".helper-job-meta").children.map((cell) => cell.textContent);
+    assert.ok(meta("smooth").includes("60fps"), meta("smooth").join(" | "));
+    assert.ok(!meta("no-rate").some((cell) => cell.includes("fps")));
+  });
+});
+
+test("a job row lists its facts as separate cells and shows only its folder, with the date apart", async () => {
+  const jobs = [
+    finishedJob("cells", 2, {
+      outputPath: "D:\\Videos\\Anime\\Made-up episode.mp4", downloadedBytes: 734003200,
+      media: { width: 1920, height: 1080, codec: "h264", bitrate: 8_200_000, fps: 59.94 }
+    }),
+    {
+      ...finishedJob("busy-cells", 3, { outputPath: "D:\\Videos\\Made-up live.mp4" }),
+      status: "running", inputMode: "direct", downloadedBytes: 1_288_490_189, totalBytes: 1_717_986_918,
+      transferRateBytesPerSecond: 5_242_880, etaSeconds: 62
+    }
+  ];
+  await withHelperJobs(jobs, async () => {
+    await timers.setIntervalCalls[0].fn();
+    const row = (id) => getElement("#helperJobs").children.find((node) => node.dataset.jobId === id);
+    const cells = (id) => row(id).querySelector(".helper-job-meta").children.map((cell) => cell.textContent);
+    const text = (node) => node.children.map((child) => typeof child === "string" ? child : child.textContent).join("");
+
+    assert.deepEqual(cells("cells"), ["1080p", "1920×1080", "60fps", "8.2 Mbps", "700 MB"]);
+    assert.equal(text(row("cells").querySelector(".helper-job-path")), "D:\\Videos\\Anime");
+    assert.match(row("cells").querySelector(".helper-job-date").textContent, /\d\d-\d\d \d\d:\d\d|\d{4}-\d\d-\d\d/);
+    assert.ok(!cells("cells").some((cell) => /\d\d:\d\d/.test(cell)), "the date is not one of the cells");
+
+    assert.deepEqual(cells("busy-cells"), ["1.2 GB / 1.6 GB", "5.0 MB/s", "1:02 left"]);
+    assert.equal(row("busy-cells").querySelector(".helper-job-date").textContent, "", "no date while downloading");
+  });
+});
+
+// Opens the download dialog for one stream; returns the overlay and its name field.
+async function openStreamDialog() {
+  const item = { url: "https://site.example/rename.m3u8", kind: "hls", title: "Rename me" };
+  const original = chromeMock.runtime.sendMessage;
+  chromeMock.runtime.sendMessage = (message) => message.type === "media:getForTab"
+    ? Promise.resolve({ ok: true, items: [item] })
+    : original(message);
+  try {
+    getElement("#rescanButton").click();
+    await settle();
+    getElement("#mediaList").children.at(-1).click();
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+  }
+  const overlay = documentMock.body.children.at(-1);
+  const nameInput = overlay.firstElementChild.children[1].children[0].children[0].children[1].firstElementChild;
+  return { overlay, nameInput };
+}
+
+test("selecting the file name and releasing the mouse over the backdrop keeps the dialog open", async () => {
+  const { overlay, nameInput } = await openStreamDialog();
+  try {
+    // A drag that starts in the field and ends outside: the click lands on the backdrop.
+    overlay.dispatch("mousedown", { target: nameInput });
+    overlay.dispatch("click");
+    assert.equal(overlay.parentNode, documentMock.body, "a drag-select must not cancel the dialog");
+
+    overlay.dispatch("mousedown");
+    overlay.dispatch("click");
+    assert.equal(overlay.parentNode, null, "a real backdrop click still cancels");
+  } finally {
+    overlay.remove();
+  }
+});
+
+test("Enter and Escape typed into an input method do not submit or close the dialog", async () => {
+  const { overlay, nameInput } = await openStreamDialog();
+  const before = runtimeMessages.length;
+  try {
+    nameInput.dispatch("keydown", { key: "Enter", isComposing: true });
+    nameInput.dispatch("keydown", { key: "Enter", keyCode: 229 });
+    documentMock.dispatch("keydown", { key: "Escape", isComposing: true });
+    assert.equal(overlay.parentNode, documentMock.body);
+    assert.equal(runtimeMessages.slice(before).some((message) => message.type === "downloads:start"), false);
+
+    documentMock.dispatch("keydown", { key: "Escape" });
+    assert.equal(overlay.parentNode, null, "a plain Escape still cancels");
+  } finally {
+    overlay.remove();
+  }
+});
+
+test("only eligible missing job rows offer re-download, including after a poll", async () => {
+  const jobs = [
+    finishedJob("missing-direct", 3, { status: "missing", inputMode: "direct" }),
+    finishedJob("missing-bili", 2, { status: "missing", inputMode: "bilibili" }),
+    finishedJob("becomes-missing", 1, { inputMode: "browser" })
+  ];
+  await withHelperJobs(jobs, async () => {
+    await timers.setIntervalCalls[0].fn();
+    const button = (id) => getElement("#helperJobs").children.find((node) => node.dataset.jobId === id)
+      .querySelector(".redownload-button");
+    const direct = button("missing-direct");
+    const bili = button("missing-bili");
+    const browser = button("becomes-missing");
+    assert.equal(direct.disabled, false);
+    assert.equal(bili.disabled, true);
+    assert.equal(browser.disabled, true);
+
+    jobs[2].status = "missing";
+    const moves = FakeElement.moves;
+    await timers.setIntervalCalls[0].fn();
+    assert.equal(FakeElement.moves, moves);
+    assert.equal(button("becomes-missing"), browser);
+    assert.equal(browser.disabled, false);
+
+    direct.click();
+    await settle();
+    assert.deepEqual(runtimeMessages.findLast((message) => message.type === "downloads:jobsRedownload"),
+      { type: "downloads:jobsRedownload", jobIds: ["missing-direct"] });
+  });
+});
+
+test("re-download asks before opening all six source pages", async () => {
+  const pages = Array.from({ length: 6 }, (_, i) => `https://site.example/video/${i}`);
+  const original = chromeMock.runtime.sendMessage;
+  const openRequests = [];
+  chromeMock.runtime.sendMessage = async (message) => {
+    if (message.type === "helper:statusGet") return { ok: true, online: true, redownloadable: 6 };
+    if (message.type === "downloads:jobsRedownload") return { ok: true, started: 1, needPage: 6, pages, opened: false };
+    if (message.type === "downloads:redownloadOpenPages") openRequests.push(message);
+    return original(message);
+  };
+  const button = getElement("#redownloadMissingButton");
+  try {
+    await timers.setIntervalCalls[0].fn();
+    button.click();
+    await settle();
+    const dialog = documentMock.body.children.at(-1)?.firstElementChild;
+    assert.equal(dialog?.children[0]?.firstElementChild?.textContent, "Open 6 pages?");
+    assert.deepEqual(openRequests, []);
+    dialog.children[1].children.at(-1).children[0].click();
+    assert.equal(documentMock.body.children.length, 0);
+    assert.deepEqual(openRequests, []);
+
+    button.click();
+    await settle();
+    documentMock.body.children.at(-1).firstElementChild.children[1].children.at(-1).children[1].click();
+    await settle();
+    assert.deepEqual(openRequests, [{ type: "downloads:redownloadOpenPages", pages }]);
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+  }
+});
+
+test("media scan variant cards show frame rate or bitrate and keep both in tooltips", async () => {
+  const url = "https://site.example/fps-master.m3u8";
+  const item = { url, kind: "hls", title: "Frame rates", variants: [
+    { url: "https://site.example/1080.m3u8", quality: "1080p", bandwidth: 3500000, fps: 60 },
+    { url: "https://site.example/720.m3u8", quality: "720p", bandwidth: 1200000, fps: null }
+  ] };
+  const original = chromeMock.runtime.sendMessage;
+  chromeMock.runtime.sendMessage = (message) => message.type === "media:getForTab"
+    ? Promise.resolve({ ok: true, items: [item] })
+    : original(message);
+  try {
+    getElement("#rescanButton").click();
+    await settle();
+    const media = getElement("#mediaList").children.at(-1);
+    const [known, unknown] = media.querySelector(".variant-list").children.slice(-2);
+    assert.equal(known.children[1].textContent, "60fps");
+    assert.match(known.title, /60fps/);
+    assert.match(known.title, /3500 kbps/);
+    assert.equal(unknown.children[1].textContent, "1200 kbps");
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+  }
+});
+
+test("media scan lists a single video's frame rate after its quality label", async () => {
+  const item = { url: "https://site.example/fps.mp4", kind: "direct", title: "Single video", quality: "720p", fps: 29.97 };
+  const original = chromeMock.runtime.sendMessage;
+  chromeMock.runtime.sendMessage = (message) => message.type === "media:getForTab"
+    ? Promise.resolve({ ok: true, items: [item] })
+    : original(message);
+  try {
+    getElement("#rescanButton").click();
+    await settle();
+    const media = getElement("#mediaList").children.at(-1);
+    const labels = media.querySelector(".media-meta-row").children.filter((node) => node.className === "meta-chip is-quality");
+    assert.deepEqual(labels.map((node) => node.textContent), ["720p", "30fps"]);
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+  }
+});
+
+test("a variant path match pre-fills the download dialog and sends the replaced job ID", async () => {
+  const variant = { url: "https://site.example/old/1080.m3u8?signature=new", quality: "1080p" };
+  const item = { url: "https://site.example/master.m3u8", kind: "hls", title: "Fresh stream", variants: [variant] };
+  const original = chromeMock.runtime.sendMessage;
+  chromeMock.runtime.sendMessage = (message) => message.type === "media:getForTab"
+    ? Promise.resolve({ ok: true, items: [item] })
+    : original(message);
+  try {
+    getElement("#rescanButton").click();
+    await settle();
+    const media = getElement("#mediaList").children.at(-1);
+    media.click();
+    const ambiguous = documentMock.body.children.at(-1).firstElementChild.children[1];
+    assert.equal(ambiguous.children[0].children[0].children[1].firstElementChild.value, "Fresh stream");
+    ambiguous.children.at(-1).children[0].click();
+
+    const messageCount = runtimeMessages.length;
+    media.querySelector(".variant-list").children.at(-1).click();
+    const body = documentMock.body.children.at(-1).firstElementChild.children[1];
+    const fields = body.children[0];
+    assert.equal(fields.children[0].children[1].firstElementChild.value, "Original stream");
+    assert.equal(fields.children[1].children[1].firstElementChild.value, "C:\\Archive");
+    body.children.at(-1).children[1].click();
+    await settle();
+    const request = runtimeMessages.findLast((message) => message.type === "downloads:start");
+    assert.deepEqual(request.output, { filename: "Original stream", downloadDir: "C:\\Archive", replacesJobId: "old-stream" });
+    assert.equal(request.variant, variant);
+    assert.equal(runtimeMessages.slice(messageCount).some((message) => message.type === "settings:update"), false);
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+    documentMock.body.children.at(-1)?.remove();
+  }
 });
