@@ -118,8 +118,11 @@ const documentMock = {
   body: new FakeElement("body"),
   documentElement: new FakeElement("html"),
   activeElement: null,
-  addEventListener() {},
-  removeEventListener() {},
+  // Document-level listeners (the dialogs' Escape key), so tests can press keys.
+  listeners: {},
+  addEventListener(type, fn) { (this.listeners[type] ||= new Set()).add(fn); },
+  removeEventListener(type, fn) { this.listeners[type]?.delete(fn); },
+  dispatch(type, event = {}) { for (const fn of [...(this.listeners[type] || [])]) fn(event); },
 };
 
 const timers = { setIntervalCalls: [], setTimeoutCalls: [] };
@@ -633,6 +636,58 @@ test("a graded job shows its frame rate", async () => {
     assert.match(meta("smooth"), /1920×1080 60fps/);
     assert.doesNotMatch(meta("no-rate"), /fps/);
   });
+});
+
+// Opens the download dialog for one stream; returns the overlay and its name field.
+async function openStreamDialog() {
+  const item = { url: "https://site.example/rename.m3u8", kind: "hls", title: "Rename me" };
+  const original = chromeMock.runtime.sendMessage;
+  chromeMock.runtime.sendMessage = (message) => message.type === "media:getForTab"
+    ? Promise.resolve({ ok: true, items: [item] })
+    : original(message);
+  try {
+    getElement("#rescanButton").click();
+    await settle();
+    getElement("#mediaList").children.at(-1).click();
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+  }
+  const overlay = documentMock.body.children.at(-1);
+  const nameInput = overlay.firstElementChild.children[1].children[0].children[0].children[1].firstElementChild;
+  return { overlay, nameInput };
+}
+
+test("selecting the file name and releasing the mouse over the backdrop keeps the dialog open", async () => {
+  const { overlay, nameInput } = await openStreamDialog();
+  try {
+    // A drag that starts in the field and ends outside: the click lands on the backdrop.
+    overlay.dispatch("mousedown", { target: nameInput });
+    overlay.dispatch("click");
+    assert.equal(overlay.parentNode, documentMock.body, "a drag-select must not cancel the dialog");
+
+    overlay.dispatch("mousedown");
+    overlay.dispatch("click");
+    assert.equal(overlay.parentNode, null, "a real backdrop click still cancels");
+  } finally {
+    overlay.remove();
+  }
+});
+
+test("Enter and Escape typed into an input method do not submit or close the dialog", async () => {
+  const { overlay, nameInput } = await openStreamDialog();
+  const before = runtimeMessages.length;
+  try {
+    nameInput.dispatch("keydown", { key: "Enter", isComposing: true });
+    nameInput.dispatch("keydown", { key: "Enter", keyCode: 229 });
+    documentMock.dispatch("keydown", { key: "Escape", isComposing: true });
+    assert.equal(overlay.parentNode, documentMock.body);
+    assert.equal(runtimeMessages.slice(before).some((message) => message.type === "downloads:start"), false);
+
+    documentMock.dispatch("keydown", { key: "Escape" });
+    assert.equal(overlay.parentNode, null, "a plain Escape still cancels");
+  } finally {
+    overlay.remove();
+  }
 });
 
 test("only eligible missing job rows offer re-download, including after a poll", async () => {

@@ -951,7 +951,7 @@ function confirmDownload(item, onConfirm, variant = null, initial = {}) {
   ], "", { content: fields, onClose: clearPendingDialog });
 
   const submit = (event) => {
-    if (event.key === "Enter") overlay.querySelector(".btn-primary")?.click();
+    if (event.key === "Enter" && !isImeKey(event)) overlay.querySelector(".btn-primary")?.click();
   };
   nameInput.addEventListener("keydown", submit);
   dirInput.addEventListener("keydown", submit);
@@ -1248,7 +1248,7 @@ function confirmBiliDownload(initial = {}) {
   ], "", { content: fields, onClose: clearPendingDialog });
 
   const submit = (event) => {
-    if (event.key === "Enter") overlay.querySelector(".btn-primary")?.click();
+    if (event.key === "Enter" && !isImeKey(event)) overlay.querySelector(".btn-primary")?.click();
   };
   nameInput?.addEventListener("keydown", submit);
   dirInput.addEventListener("keydown", submit);
@@ -1293,6 +1293,12 @@ async function startBiliDownload(pages, output) {
 // behave like the cancel path (close without a callback).
 // options.content: extra element shown above the buttons.
 // options.onClose: runs whenever the dialog closes, by any path.
+// A key that an input method (e.g. Chinese pinyin) is using to pick or cancel
+// a candidate; Chrome reports keyCode 229 for some of these instead.
+function isImeKey(event) {
+  return Boolean(event.isComposing) || event.keyCode === 229;
+}
+
 function openDialog(titleText, nameText, kindText, actions, actionsClassName = "", options = {}) {
   closeActiveDialog?.();
 
@@ -1336,7 +1342,7 @@ function openDialog(titleText, nameText, kindText, actions, actionsClassName = "
   };
   closeActiveDialog = close;
   const onKey = (event) => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape" && !isImeKey(event)) close();
   };
   for (const action of actions) {
     const button = document.createElement("button");
@@ -1355,8 +1361,15 @@ function openDialog(titleText, nameText, kindText, actions, actionsClassName = "
   dialog.appendChild(head);
   dialog.appendChild(body);
   overlay.appendChild(dialog);
+  // Only a press that starts on the backdrop cancels: selecting text in a
+  // field and releasing outside the dialog also sends the click there.
+  let pressedOnBackdrop = false;
+  overlay.addEventListener("mousedown", (event) => {
+    pressedOnBackdrop = event.target === overlay;
+  });
   overlay.addEventListener("click", (event) => {
-    if (event.target === overlay) close();
+    if (event.target === overlay && pressedOnBackdrop) close();
+    pressedOnBackdrop = false;
   });
   document.addEventListener("keydown", onKey);
   document.body.appendChild(overlay);
