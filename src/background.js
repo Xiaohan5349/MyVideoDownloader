@@ -410,7 +410,7 @@ async function enrichMediaItem(item, { timeoutMs = ENRICH_WAIT_MS, onDetails } =
   const probe = earlyProbe || (needsQualityProbe(details) ? probeMediaQuality(details) : null);
   if (!probe) return details;
   const remainingMs = Math.max(0, timeoutMs - (Date.now() - started));
-  return withQuality(details, await withTimeout(probe, remainingMs, ""));
+  return withQuality(details, await withTimeout(probe, remainingMs, null));
 }
 
 // Direct files and single-quality HLS playlists carry no resolution, so the
@@ -421,7 +421,7 @@ function needsQualityProbe(item) {
   return item.kind === "direct" && !AUDIO_EXTENSIONS.has(item.extension);
 }
 
-// Resolves to a label like "1080p", or "" when the helper cannot read one.
+// Resolves to the stream's quality and frame rate, or null if the probe fails.
 async function probeMediaQuality(item) {
   try {
     const response = await fetch(`${HELPER_URL}/probe-quality`, {
@@ -430,21 +430,27 @@ async function probeMediaQuality(item) {
       body: JSON.stringify({ url: item.url, kind: item.kind, headers: helperHeadersForMedia(item) })
     });
     const payload = await response.json().catch(() => ({}));
-    return response.ok && payload.quality ? payload.quality : "";
+    return response.ok ? {
+      quality: payload?.quality || "",
+      fps: Number.isFinite(payload?.fps) ? payload.fps : null
+    } : null;
   } catch {
-    return "";
+    return null;
   }
 }
 
-function withQuality(item, quality) {
-  if (!quality || item.quality) return item;
+function withQuality(item, probe) {
+  if (!probe) return item;
+  const { quality, fps } = probe;
+  if ((!quality || item.quality) && fps === null) return item;
+  const enriched = { ...item, quality: item.quality || quality, fps: fps ?? item.fps };
   // A playlist's size estimate needs a bitrate; the quality now gives one.
-  const estimatedSize = item.size || item.estimatedSize
+  const estimatedSize = item.quality || item.size || item.estimatedSize
     ? null
     : estimateBytes(item.durationSeconds, fallbackBandwidthForQuality(quality));
   return estimatedSize
-    ? { ...item, quality, estimatedSize, sizeSource: "estimated" }
-    : { ...item, quality };
+    ? { ...enriched, estimatedSize, sizeSource: "estimated" }
+    : enriched;
 }
 
 async function enrichMediaDetails(item) {

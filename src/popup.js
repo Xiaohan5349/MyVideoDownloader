@@ -1,5 +1,5 @@
 import {
-  DEFAULT_JOB_SORT, MESSAGE, REDOWNLOAD_TARGETS_KEY, canRedownload, ffmpegCommand, findRedownloadTarget, highlightRanges,
+  DEFAULT_JOB_SORT, MESSAGE, REDOWNLOAD_TARGETS_KEY, canRedownload, ffmpegCommand, findRedownloadTarget, fpsLabel, highlightRanges,
   jobDateLabel, jobProgressFraction, qualityGrade, recentRows, sanitizeFilename, siteKey, sortMediaByQuality, sortRows
 } from "./shared.js";
 import { getMessage, getUserLanguage, setUserLanguage, applyLanguageUI } from "./i18n.js";
@@ -848,8 +848,8 @@ function fillJobMeta(meta, job) {
   }
   const { width, height, bitrate, fps } = job.media;
   meta.textContent = "";
-  const frameRate = Number(fps) > 0 ? ` ${Math.round(fps)}fps` : "";
-  meta.append(textSpan("q-tier", quality.tier), ` ${width}×${height}${frameRate}`);
+  const frameRate = fpsLabel(fps);
+  meta.append(textSpan("q-tier", quality.tier), ` ${width}×${height}${frameRate ? ` ${frameRate}` : ""}`);
   if (Number(bitrate) > 0) {
     meta.append(" / ", textSpan(quality.lowBitrate ? "q-rate is-low" : "q-rate", `${(bitrate / 1e6).toFixed(1)} Mbps${quality.lowBitrate ? " ▼" : ""}`));
   }
@@ -1522,15 +1522,14 @@ function renderVariants(container, variants, item = null) {
     const quality = document.createElement("b");
     quality.textContent = variant.quality || getMessage("labelStream");
     const detail = document.createElement("small");
-    const details = [
-      variant.bandwidth ? `${Math.round(variant.bandwidth / 1000)} kbps` : "",
-      variantSizeLabel(variant)
-    ].filter(Boolean);
+    const frameRate = fpsLabel(variant.fps);
+    const bitrate = variant.bandwidth ? `${Math.round(variant.bandwidth / 1000)} kbps` : "";
+    const size = variantSizeLabel(variant);
     // One fact per line inside the narrow ticket (CSS white-space: pre-line).
-    detail.textContent = details.join("\n");
+    detail.textContent = [frameRate || bitrate, size].filter(Boolean).join("\n");
     chip.appendChild(quality);
     if (detail.textContent) chip.appendChild(detail);
-    chip.title = [quality.textContent, ...details].join(" - ");
+    chip.title = [quality.textContent, frameRate, bitrate, size].filter(Boolean).join(" - ");
     container.appendChild(chip);
   }
   container.hidden = false;
@@ -1859,6 +1858,7 @@ function renderMediaMeta(container, item) {
   const chips = [
     { text: item.extension ? `.${item.extension}` : "", className: "" },
     { text: item.quality || "", className: "is-quality" },
+    { text: fpsLabel(item.fps), className: "is-quality" },
     { text: mediaSizeLabel(item), className: item.estimatedSize && !item.size ? "is-quality" : "" },
     { text: item.isProtected ? item.unsupportedReason || getMessage("labelUnsupported") : "", className: "is-warning" }
   ].filter((chip) => chip.text);

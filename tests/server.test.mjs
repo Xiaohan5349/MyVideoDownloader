@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -12,7 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Set env vars BEFORE dynamic import so server.js skips auto-listen
 process.env.NODE_ENV = "test";
 process.env.PORT = "0"; // Random port
-process.env.DOWNLOAD_DIR = path.join(__dirname, "..", "helper", "test-downloads");
+process.env.DOWNLOAD_DIR = await mkdtemp(path.join(tmpdir(), "ds-video-test-downloads-"));
 process.env.CONFIG_PATH = path.join(process.env.DOWNLOAD_DIR, "helper-settings.json");
 process.env.JOBS_PATH = path.join(process.env.DOWNLOAD_DIR, "helper-jobs.json");
 // Small chunks so a few KB of test data spreads over several range requests.
@@ -29,7 +30,6 @@ let baseUrl;
 
 describe("server.js HTTP API", () => {
   before(async () => {
-    await mkdir(process.env.DOWNLOAD_DIR, { recursive: true });
     await new Promise((resolve) => {
       server.listen(0, "127.0.0.1", () => {
         const addr = server.address();
@@ -49,7 +49,7 @@ describe("server.js HTTP API", () => {
         await rm(job.tempDir, { recursive: true, force: true });
       }
     }
-    await rm(process.env.DOWNLOAD_DIR, { recursive: true, force: true });
+    await rm(process.env.DOWNLOAD_DIR, { recursive: true, force: true, maxRetries: 3 });
   });
 
 // Helper to make HTTP requests
@@ -255,7 +255,49 @@ it("POST /probe-quality rejects a non-http URL", async () => {
 it("POST /probe-quality answers with an empty quality when the stream cannot be read", async () => {
   const res = await fetchJson("/probe-quality", { method: "POST", body: { url: "http://127.0.0.1:1/missing.mp4", kind: "direct" } });
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body, { ok: true, width: null, height: null, quality: "" });
+  assert.deepEqual(res.body, { ok: true, width: null, height: null, quality: "", fps: null });
+});
+
+it("POST /probe-quality returns the frame rate of a video", async (t) => {
+  const media = await bilibiliMedia();
+  if (!media) return t.skip("ffmpeg is not installed");
+  const video = await startUpstream(media.video);
+  try {
+    const res = await fetchJson("/probe-quality", { method: "POST", body: { url: video.url, kind: "direct" } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.fps, 10);
+  } finally {
+    await closeUpstreams(video);
+  }
+});
+
+it("POST /inspect returns valid HLS variant frame rates", async () => {
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2500000,FRAME-RATE=59.940",
+    "high.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=1400000",
+    "mid.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=800000,FRAME-RATE=invalid",
+    "low.m3u8"
+  ].join("\n");
+  const stream = await startUpstream(Buffer.from("#EXTM3U\n#EXTINF:10,\nseg.ts\n#EXT-X-ENDLIST"), {
+    onRequest(req, res) {
+      if (req.url !== "/master.m3u8") return false;
+      res.end(master);
+      return true;
+    }
+  });
+  try {
+    const url = new URL("/master.m3u8", stream.url);
+    const res = await fetchJson("/inspect", { method: "POST", body: { url: url.href, kind: "hls" } });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.variants.map(({ fps, durationSeconds }) => [fps, durationSeconds]), [
+      [59.94, 10], [null, 10], [null, 10]
+    ]);
+  } finally {
+    await closeUpstreams(stream);
+  }
 });
 
 it("POST /download with missing URL returns 400", async () => {
@@ -783,11 +825,11 @@ it("POST /settings with invalid dir returns 400", async () => {
 });
 
 it("POST /settings with valid dir returns 200", async () => {
-  const tmpDir = path.join(__dirname, "..", "helper", "test-downloads");
+  const tmpDir = process.env.DOWNLOAD_DIR;
   const res = await fetchJson("/settings", { method: "POST", body: { downloadDir: tmpDir } });
   assert.equal(res.status, 200);
   assert.equal(res.body.ok, true);
-  assert.ok(res.body.settings.downloadDir.includes("test-downloads"));
+  assert.equal(res.body.settings.downloadDir, tmpDir);
 });
 
 // ─── Pick Folder ───

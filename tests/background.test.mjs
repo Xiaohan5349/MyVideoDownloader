@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MESSAGE = {
   MEDIA_ADD_DETECTED: "media:addDetected",
+  STREAM_VARIANTS_GET: "streams:getVariants",
   DOWNLOADS_START: "downloads:start",
   DOWNLOADS_JOBS_CLEAR_MISSING: "downloads:jobClearMissing",
 };
@@ -388,7 +389,7 @@ test("a resolution probe that never answers does not cost the size", async (t) =
   assert.equal(response.items[0].quality, "");
 });
 
-test("a probed HLS playlist also gets a size estimate from its quality", async () => {
+test("a probed HLS playlist gets its frame rate and a size estimate from its quality", async () => {
   await mock.storage.local.set({
     "tabMedia:10": [{
       id: "https://site.example::https://cdn.example.com/single.m3u8",
@@ -408,12 +409,32 @@ test("a probed HLS playlist also gets a size estimate from its quality", async (
   });
   // 100 s media playlist without RESOLUTION.
   mock.tabs.sendMessageResult = { ok: true, text: "#EXTM3U\n#EXTINF:100,\na.ts\n#EXT-X-ENDLIST" };
-  globalThis.fetch = async () => Response.json({ ok: true, width: 1280, height: 720, quality: "720p" });
+  globalThis.fetch = async (url) => {
+    assert.equal(String(url), "http://127.0.0.1:8765/probe-quality");
+    return Response.json({ ok: true, width: 1280, height: 720, quality: "720p", fps: 29.97 });
+  };
 
   const response = await sendRuntimeMessage({ type: "media:getForTab", tabId: 10 });
   assert.equal(response.items[0].quality, "720p");
+  assert.equal(response.items[0].fps, 29.97);
   assert.equal(response.items[0].estimatedSize, 35_000_000); // 100 s × 2.8 Mbps
   assert.equal(response.items[0].sizeSource, "estimated");
+});
+
+test("STREAM_VARIANTS_GET preserves frame rates after inspecting HLS child playlists", async (t) => {
+  const url = "https://site.example/master.m3u8";
+  const master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,FRAME-RATE=59.940\nchild.m3u8";
+  const child = "#EXTM3U\n#EXTINF:10,\nseg.ts\n#EXT-X-ENDLIST";
+  const manifests = t.mock.method(chrome.tabs, "sendMessage", async (_tabId, message) => ({
+    ok: true, text: message.url === url ? master : child
+  }));
+  const probe = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  const response = await sendRuntimeMessage({ type: MESSAGE.STREAM_VARIANTS_GET, item: { url, tabId: 10 } });
+  assert.equal(response.ok, true);
+  assert.equal(manifests.mock.callCount(), 2);
+  assert.equal(probe.mock.callCount(), 0);
+  assert.equal(response.variants[0].durationSeconds, 10);
+  assert.equal(response.variants[0].fps, 59.94);
 });
 
 test("MEDIA_GET_FOR_TAB keeps same-title direct media with different URLs", async () => {

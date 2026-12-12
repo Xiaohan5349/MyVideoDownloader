@@ -8,6 +8,7 @@ import {
   fallbackBandwidthForQuality,
   ffmpegCommand,
   findRedownloadTarget,
+  fpsLabel,
   highlightRanges,
   mergeSettings,
   siteKey,
@@ -75,6 +76,25 @@ test("normalizeMediaItem keeps a validated type for extensionless signed media U
   assert.equal(item.extension, "mp4");
   assert.equal(item.kind, "direct");
   assert.equal(item.quality, "720p");
+});
+
+test("normalizeMediaItem and addUniqueMedia keep finite frame rates", () => {
+  const media = { url: "https://site.example/clip.mp4" };
+  assert.equal(normalizeMediaItem({ ...media, fps: 29.97 }).fps, 29.97);
+  for (const fps of [undefined, "30", Infinity, NaN]) {
+    assert.equal(normalizeMediaItem({ ...media, fps }).fps, null);
+  }
+  const first = addUniqueMedia([], [{ ...media, fps: 29.97 }]);
+  assert.equal(addUniqueMedia(first, [media])[0].fps, 29.97);
+  assert.equal(addUniqueMedia(first, [{ ...media, fps: 60 }])[0].fps, 60);
+});
+
+test("fpsLabel rounds positive frame rates and omits unknown values", () => {
+  assert.equal(fpsLabel(59.94), "60fps");
+  assert.equal(fpsLabel("29.97"), "30fps");
+  for (const fps of [undefined, null, 0, -1, "invalid"]) {
+    assert.equal(fpsLabel(fps), "");
+  }
 });
 
 test("sanitizeFilename strips invalid path characters and adds extension", () => {
@@ -204,6 +224,19 @@ test("parseHlsManifest extracts variants and DRM state", () => {
   assert.equal(parsed.variants[2].quality, "1080p");
 });
 
+test("parseHlsManifest reads valid variant frame rates", () => {
+  const parsed = parseHlsManifest([
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2500000,FRAME-RATE=59.940",
+    "high.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=1400000",
+    "mid.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=800000,FRAME-RATE=invalid",
+    "low.m3u8"
+  ].join("\n"), "https://site.example/master.m3u8");
+  assert.deepEqual(parsed.variants.map((variant) => variant.fps), [59.94, null, null]);
+});
+
 test("parseHlsManifest reads media playlist duration for estimates", () => {
   const parsed = parseHlsManifest("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:6.5,\nseg1.ts");
   assert.equal(parsed.durationSeconds, 10.5);
@@ -248,7 +281,8 @@ test("parseDashManifest extracts representations and DRM state", () => {
   assert.deepEqual(parsed.variants[0], {
     url: "https://cdn.example.com/stream.mpd",
     quality: "720p",
-    bandwidth: 1200000
+    bandwidth: 1200000,
+    fps: null
   });
 });
 

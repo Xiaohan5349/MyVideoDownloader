@@ -5,7 +5,7 @@
 ### Added
 
 - Re-download removed direct and HLS/DASH videos from the Helper tab, one at a time or for the current search and site filter. Downloads use their original names and folders. When a fresh link is needed, the source page opens and the download dialog fills in those details. Opening more than five pages requires confirmation.
-- Finished video rows show the frame rate when available, rounded to a whole number.
+- Media scan quality cards, single-quality media items, and finished video rows show the frame rate when available, rounded to a whole number. Quality cards show the bitrate when the frame rate is unknown and include both values in their tooltips when available.
 
 ## v1.14.0 - 2026-11-06
 

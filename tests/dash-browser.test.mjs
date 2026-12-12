@@ -58,9 +58,17 @@ test("listDashVariants lists MP4 video qualities only, best first, one per quali
   assert.equal(listed.hasDrm, false);
   assert.equal(listed.durationSeconds, 10);
   assert.deepEqual(listed.variants, [
-    { url: MPD_URL, quality: "720p", bandwidth: 3500000 },
-    { url: MPD_URL, quality: "360p", bandwidth: 800000 }
+    { url: MPD_URL, quality: "720p", bandwidth: 3500000, fps: null },
+    { url: MPD_URL, quality: "360p", bandwidth: 800000, fps: null }
   ]);
+});
+
+test("listDashVariants parses and inherits frame rates from the highest bandwidth representation", () => {
+  const mpd = numberMpd
+    .replace('contentType="video" mimeType="video/mp4"', 'contentType="video" mimeType="video/mp4" frameRate="30"')
+    .replace('id="v720hi"', 'id="v720hi" frameRate="60000/1001"');
+  const { variants } = listDashVariants(mpd, MPD_URL);
+  assert.deepEqual(variants.map(({ quality, fps }) => [quality, fps]), [["720p", 59.94], ["360p", 30]]);
 });
 
 test("buildDashTracks expands $Number$ templates for the best video and audio", () => {

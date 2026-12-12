@@ -268,6 +268,7 @@ export function normalizeMediaItem(input, fallback = {}) {
     frameId: Number.isInteger(input.frameId) && input.frameId >= 0 ? input.frameId : null,
     tabId: Number.isInteger(input.tabId) && input.tabId >= 0 ? input.tabId : null,
     quality: input.quality || inferQualityLabel(input.url) || "",
+    fps: Number.isFinite(input.fps) ? input.fps : null,
     size: Number.isFinite(input.size) ? input.size : null,
     estimatedSize: Number.isFinite(input.estimatedSize) ? input.estimatedSize : null,
     sizeSource: input.sizeSource || "",
@@ -310,6 +311,7 @@ function mergeMediaItems(previous, incoming) {
     frameId: incoming.frameId ?? previous.frameId,
     tabId: incoming.tabId ?? previous.tabId,
     quality: incoming.quality || previous.quality || "",
+    fps: incoming.fps ?? previous.fps,
     size: incoming.size ?? previous.size ?? null,
     estimatedSize: incoming.estimatedSize || previous.estimatedSize || null,
     sizeSource: incoming.sizeSource || previous.sizeSource || "",
@@ -335,9 +337,12 @@ export function parseHlsManifest(text = "", manifestUrl = "") {
       continue;
     }
     if (line.startsWith("#EXT-X-STREAM-INF")) {
+      const frameRate = readAttribute(line, "FRAME-RATE");
+      const fps = /^[\d.]+$/.test(frameRate) ? Number(frameRate) : 0;
       pendingVariant = {
         bandwidth: readAttribute(line, "BANDWIDTH"),
-        resolution: readAttribute(line, "RESOLUTION")
+        resolution: readAttribute(line, "RESOLUTION"),
+        fps: Number.isFinite(fps) && fps > 0 ? Number(fps.toFixed(2)) : null
       };
       continue;
     }
@@ -346,6 +351,7 @@ export function parseHlsManifest(text = "", manifestUrl = "") {
         url: resolveUrl(line, manifestUrl),
         quality: qualityLabel(pendingVariant.resolution, pendingVariant.bandwidth),
         bandwidth: pendingVariant.bandwidth ? Number(pendingVariant.bandwidth) : null,
+        fps: pendingVariant.fps,
         estimatedSize: null,
         durationSeconds: null
       });
@@ -381,6 +387,10 @@ export function inferQualityLabel(value = "") {
 
 // Video qualities only (audio tracks are paired automatically), best first.
 export { listDashVariants as parseDashManifest } from "./dash-browser.js";
+
+export function fpsLabel(fps) {
+  return Number(fps) > 0 ? `${Math.round(fps)}fps` : "";
+}
 
 function readAttribute(line, key) {
   const match = line.match(new RegExp(`${key}=([^,]+)`, "i"));

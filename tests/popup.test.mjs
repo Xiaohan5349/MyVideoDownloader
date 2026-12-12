@@ -45,7 +45,7 @@ class FakeElement {
   dispatch(type, event = {}) { for (const fn of this._listeners[type] || []) fn({ target: this, ...event }); }
   setAttribute() {}
   querySelector(selector) {
-    if ([".variant-list", ".helper-job-meta", ".redownload-button"].includes(selector)) {
+    if ([".variant-list", ".media-meta-row", ".helper-job-meta", ".redownload-button"].includes(selector)) {
       this._queried ||= new Map();
       if (!this._queried.has(selector)) {
         this._queried.set(selector, new FakeElement(selector === ".redownload-button" ? "button" : "div"));
@@ -54,7 +54,6 @@ class FakeElement {
     }
     if (selector === ".media-title") return new FakeElement("div");
     if (selector === ".media-kind") return new FakeElement("div");
-    if (selector === ".media-meta-row") return new FakeElement("div");
     if (selector === ".job-status") return new FakeElement("div");
     if (selector === ".download-button") return new FakeElement("button");
     if (selector === ".helper-job-title") return new FakeElement("div");
@@ -694,6 +693,47 @@ test("re-download asks before opening all six source pages", async () => {
     documentMock.body.children.at(-1).firstElementChild.children[1].children.at(-1).children[1].click();
     await settle();
     assert.deepEqual(openRequests, [{ type: "downloads:redownloadOpenPages", pages }]);
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+  }
+});
+
+test("media scan variant cards show frame rate or bitrate and keep both in tooltips", async () => {
+  const url = "https://site.example/fps-master.m3u8";
+  const item = { url, kind: "hls", title: "Frame rates", variants: [
+    { url: "https://site.example/1080.m3u8", quality: "1080p", bandwidth: 3500000, fps: 60 },
+    { url: "https://site.example/720.m3u8", quality: "720p", bandwidth: 1200000, fps: null }
+  ] };
+  const original = chromeMock.runtime.sendMessage;
+  chromeMock.runtime.sendMessage = (message) => message.type === "media:getForTab"
+    ? Promise.resolve({ ok: true, items: [item] })
+    : original(message);
+  try {
+    getElement("#rescanButton").click();
+    await settle();
+    const media = getElement("#mediaList").children.at(-1);
+    const [known, unknown] = media.querySelector(".variant-list").children.slice(-2);
+    assert.equal(known.children[1].textContent, "60fps");
+    assert.match(known.title, /60fps/);
+    assert.match(known.title, /3500 kbps/);
+    assert.equal(unknown.children[1].textContent, "1200 kbps");
+  } finally {
+    chromeMock.runtime.sendMessage = original;
+  }
+});
+
+test("media scan lists a single video's frame rate after its quality label", async () => {
+  const item = { url: "https://site.example/fps.mp4", kind: "direct", title: "Single video", quality: "720p", fps: 29.97 };
+  const original = chromeMock.runtime.sendMessage;
+  chromeMock.runtime.sendMessage = (message) => message.type === "media:getForTab"
+    ? Promise.resolve({ ok: true, items: [item] })
+    : original(message);
+  try {
+    getElement("#rescanButton").click();
+    await settle();
+    const media = getElement("#mediaList").children.at(-1);
+    const labels = media.querySelector(".media-meta-row").children.filter((node) => node.className === "meta-chip is-quality");
+    assert.deepEqual(labels.map((node) => node.textContent), ["720p", "30fps"]);
   } finally {
     chromeMock.runtime.sendMessage = original;
   }

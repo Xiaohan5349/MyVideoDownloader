@@ -1192,8 +1192,8 @@ async function inspectForUi(payload) {
   };
 }
 
-// Direct files and single-quality HLS playlists do not state a resolution,
-// so read it from the first video stream. Results (including failures) are
+// Read resolution and frame rate from the first video stream of direct
+// files and single-quality HLS playlists. Results (including failures) are
 // cached so reopening the popup does not start ffprobe again.
 const qualityProbeCache = new Map();
 
@@ -1204,9 +1204,12 @@ async function probeQualityForUi(payload) {
   const cached = qualityProbeCache.get(url);
   if (cached && now - cached.at < QUALITY_PROBE_CACHE_MS) return cached.result;
 
-  const size = await runFfprobe(url, normalizeHeaders(payload.headers || []), payload.kind === "hls");
-  const shortSide = size ? Math.min(size.width, size.height) : 0;
-  const result = { ok: true, width: size?.width || null, height: size?.height || null, quality: shortSide ? `${shortSide}p` : "" };
+  const video = await runFfprobe(url, normalizeHeaders(payload.headers || []), payload.kind === "hls");
+  const shortSide = video ? Math.min(video.width, video.height) : 0;
+  const result = {
+    ok: true, width: video?.width || null, height: video?.height || null,
+    quality: shortSide ? `${shortSide}p` : "", fps: video?.fps ?? null
+  };
   for (const [key, entry] of qualityProbeCache) {
     if (now - entry.at >= QUALITY_PROBE_CACHE_MS) qualityProbeCache.delete(key);
   }
@@ -1214,7 +1217,7 @@ async function probeQualityForUi(payload) {
   return result;
 }
 
-// Resolves to { width, height } of the first video stream, or null.
+// Resolves to { width, height, fps } of the first video stream, or null.
 function runFfprobe(url, headers, isPlaylist) {
   const args = ["-v", "error", "-rw_timeout", "5000000", "-protocol_whitelist", "file,http,https,tcp,tls,crypto"];
   const userAgent = headers.find((header) => header.name.toLowerCase() === "user-agent")?.value;
@@ -1225,7 +1228,7 @@ function runFfprobe(url, headers, isPlaylist) {
   if (userAgent) args.push("-user_agent", userAgent);
   if (headerText) args.push("-headers", `${headerText}\r\n`);
   if (isPlaylist) args.push("-allowed_extensions", "ALL", "-allowed_segment_extensions", "ALL", "-extension_picky", "0");
-  args.push("-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", url);
+  args.push("-select_streams", "v:0", "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate", "-of", "json", url);
 
   return new Promise((resolve) => {
     let output = "";
@@ -1246,7 +1249,9 @@ function runFfprobe(url, headers, isPlaylist) {
     child.on("close", () => {
       try {
         const stream = JSON.parse(output).streams?.[0];
-        finish(stream?.width > 0 && stream?.height > 0 ? { width: stream.width, height: stream.height } : null);
+        if (!(stream?.width > 0 && stream?.height > 0)) return finish(null);
+        const fps = parseFrameRate(stream.avg_frame_rate) ?? parseFrameRate(stream.r_frame_rate);
+        finish({ width: stream.width, height: stream.height, fps });
       } catch {
         finish(null);
       }
@@ -1962,9 +1967,12 @@ function parseHlsVariants(text, manifestUrl) {
     const line = rawLine.trim();
     if (!line) continue;
     if (line.startsWith("#EXT-X-STREAM-INF")) {
+      const frameRate = readAttribute(line, "FRAME-RATE");
+      const fps = /^[\d.]+$/.test(frameRate) ? Number(frameRate) : 0;
       pending = {
         bandwidth: readAttribute(line, "BANDWIDTH"),
-        resolution: readAttribute(line, "RESOLUTION")
+        resolution: readAttribute(line, "RESOLUTION"),
+        fps: Number.isFinite(fps) && fps > 0 ? Number(fps.toFixed(2)) : null
       };
       continue;
     }
@@ -1974,6 +1982,7 @@ function parseHlsVariants(text, manifestUrl) {
         url: resolveUrl(line, manifestUrl),
         quality: qualityLabel(pending.resolution, pending.bandwidth),
         bandwidth: Number.isFinite(bandwidth) && bandwidth > 0 ? bandwidth : null,
+        fps: pending.fps,
         estimatedSize: null,
         durationSeconds: null
       });
