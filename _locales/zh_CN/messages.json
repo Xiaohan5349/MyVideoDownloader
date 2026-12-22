@@ -101,6 +101,18 @@
   "settingsLanguageZh": {
     "message": "简体中文"
   },
+  "settingsThemeLabel": {
+    "message": "主题"
+  },
+  "settingsThemeSystem": {
+    "message": "跟随系统"
+  },
+  "settingsThemeLight": {
+    "message": "浅色"
+  },
+  "settingsThemeDark": {
+    "message": "深色"
+  },
   "settingsHeading": {
     "message": "DS 视频下载器 · 系统设置"
   },
