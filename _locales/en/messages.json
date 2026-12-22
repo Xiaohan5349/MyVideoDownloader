@@ -101,6 +101,18 @@
   "settingsLanguageZh": {
     "message": "简体中文"
   },
+  "settingsThemeLabel": {
+    "message": "Theme"
+  },
+  "settingsThemeSystem": {
+    "message": "Follow system"
+  },
+  "settingsThemeLight": {
+    "message": "Light"
+  },
+  "settingsThemeDark": {
+    "message": "Dark"
+  },
   "settingsHeading": {
     "message": "DS Video Downloader Settings"
   },

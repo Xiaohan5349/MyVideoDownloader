@@ -1,6 +1,6 @@
 /* DS Video Downloader — "Bento Grid" theme (preset card: Bento Grid Dark, plus a derived light set).
    Shared by popup.html and options.html. System fonts only (works offline).
-   Light/dark follows the OS via prefers-color-scheme; both sets use the same token names.
+   theme.js sets data-theme (follows the OS unless the user picked one); both sets use the same token names.
    Motion animates transform/opacity only; the single infinite animation is the
    indeterminate progress bar, which exists only while a job is queued or running
    or the popup is scanning the page. */
@@ -44,36 +44,34 @@
 }
 
 /* Light: canvas darkest, tiles brightest; accents darkened until small text clears 4.5:1. */
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --page: #eceef2;
-    --tile: #ffffff;
-    --tile-2: #f5f6f8;
-    --inset: #f0f2f5;
-    --edge: rgba(20, 26, 38, 0.1);
-    --edge-hi: rgba(20, 26, 38, 0.2);
-    --edge-max: rgba(20, 26, 38, 0.36);
-    --tx: #14161b;
-    --tx-2: #4d525b;
-    --tx-3: #646973;
-    --blue: #2c5bd0;
-    --teal: #0b7666;
-    --amber: #7a4e00;
-    --coral: #c2372a;
-    --violet: #6a3fc8;
-    --q-glow: 0px;
-    --on-blue: #ffffff;
-    --blue-wash: rgba(44, 91, 208, 0.1);
-    --teal-wash: rgba(11, 118, 102, 0.1);
-    --amber-wash: rgba(196, 132, 0, 0.11);
-    --coral-wash: rgba(194, 55, 42, 0.09);
-    --neutral-wash: rgba(20, 26, 38, 0.06);
-    --hover: rgba(20, 26, 38, 0.05);
-    --spot: rgba(44, 91, 208, 0.06);
-    --scrim: rgba(24, 28, 36, 0.42);
-    --lift: 0 24px 50px -22px rgba(20, 26, 38, 0.35);
-  }
+:root[data-theme="light"] {
+  color-scheme: light;
+  --page: #eceef2;
+  --tile: #ffffff;
+  --tile-2: #f5f6f8;
+  --inset: #f0f2f5;
+  --edge: rgba(20, 26, 38, 0.1);
+  --edge-hi: rgba(20, 26, 38, 0.2);
+  --edge-max: rgba(20, 26, 38, 0.36);
+  --tx: #14161b;
+  --tx-2: #4d525b;
+  --tx-3: #646973;
+  --blue: #2c5bd0;
+  --teal: #0b7666;
+  --amber: #7a4e00;
+  --coral: #c2372a;
+  --violet: #6a3fc8;
+  --q-glow: 0px;
+  --on-blue: #ffffff;
+  --blue-wash: rgba(44, 91, 208, 0.1);
+  --teal-wash: rgba(11, 118, 102, 0.1);
+  --amber-wash: rgba(196, 132, 0, 0.11);
+  --coral-wash: rgba(194, 55, 42, 0.09);
+  --neutral-wash: rgba(20, 26, 38, 0.06);
+  --hover: rgba(20, 26, 38, 0.05);
+  --spot: rgba(44, 91, 208, 0.06);
+  --scrim: rgba(24, 28, 36, 0.42);
+  --lift: 0 24px 50px -22px rgba(20, 26, 38, 0.35);
 }
 
 * {

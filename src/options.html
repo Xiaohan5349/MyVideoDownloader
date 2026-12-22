@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title data-i18n="brandName">DS Video Downloader</title>
+    <script src="theme.js"></script>
     <link rel="stylesheet" href="popup.css">
     <style>
       body { min-height: 100vh; }
@@ -39,6 +40,14 @@
           <select id="langSelector" class="lang-select">
             <option value="en" data-i18n="settingsLanguageEn">English</option>
             <option value="zh_CN" data-i18n="settingsLanguageZh">简体中文</option>
+          </select>
+        </label>
+        <label class="setting-row tile">
+          <span class="setting-label" data-i18n="settingsThemeLabel">Theme</span>
+          <select id="themeSelect">
+            <option value="system" data-i18n="settingsThemeSystem">Follow system</option>
+            <option value="light" data-i18n="settingsThemeLight">Light</option>
+            <option value="dark" data-i18n="settingsThemeDark">Dark</option>
           </select>
         </label>
         <div id="savedMsg" class="options-saved" role="status"></div>

@@ -1,6 +1,6 @@
 # DS Video Downloader
 
-A Chrome MV3 extension for downloading HLS/DASH streaming videos, direct media files and Bilibili videos. Tile-based ("bento") interface with automatic light and dark themes.
+A Chrome MV3 extension for downloading HLS/DASH streaming videos, direct media files and Bilibili videos. Tile-based ("bento") interface with light and dark themes that follow the system or your choice in Settings.
 
 > [中文版](README_zh.md)
 

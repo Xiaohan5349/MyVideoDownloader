@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Theme setting in the popup and on the options page: follow the system (default), light or dark.
+
 ## v1.15.0 - 2026-12-11
 
 ### Added
